@@ -1,0 +1,2285 @@
+//! Dense dual active-set QP solver: a Rust port of the core of DAQP
+//! (Arnström, Bemporad & Axehill, "A Dual Active-Set Solver for Embedded
+//! Quadratic Programming Using Recursive LDLᵀ Updates", IEEE TAC 2022;
+//! <https://github.com/darnstrom/daqp>, MIT license, ported from v0.12.1).
+//!
+//! Plain slices only, no linear-algebra crate. For a QP given as separate
+//! equality / inequality matrices in column-major order (nalgebra's layout),
+//! with change detection and stage-shifted warm starts, see
+//! [`crate::dense::DenseQp`].
+//!
+//! Problem:
+//!
+//! ```text
+//!   min  ½ xᵀ H x + fᵀ x     s.t.  bl ≤ A x ≤ bu
+//! ```
+//!
+//! with `H` positive semidefinite (a singular `H` is handled by proximal
+//! iterations, [`Settings::eps_prox`]). A row with `bl == bu` is an
+//! equality. Matrices are row-major. The QP is turned into the least-distance problem
+//! `min ½‖u‖²  s.t.  dl ≤ M u ≤ du` with `H = RᵀR`, `M = A R⁻¹` (rows
+//! normalised), `u = R x + v`, `v = R⁻ᵀ f`, whose dual is solved by adding /
+//! removing one constraint per iteration while an LDLᵀ factorisation of
+//! `M_W M_Wᵀ` is updated recursively.
+//!
+//! Ported: the LDP transformation, the main loop (`daqp_ldp`), the recursive
+//! LDLᵀ updates with pivoting and pivot refinement, the singular-direction
+//! step, the cycle guard, iterative refinement, and hot start (working set
+//! and factors kept between solves). Not ported: simple bounds as a separate
+//! class, soft constraints, branch and bound, hierarchical QPs, AVIs,
+//! equality elimination, multistage
+//! (for OCPs see [`crate::ocp`], which builds the least-distance
+//! problem by a Riccati recursion and solves it with this solver).
+
+// Index loops mirror the C original; rewriting them as iterator chains would
+// obscure the correspondence.
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::too_many_arguments
+)]
+
+const ACTIVE: u8 = 1;
+const LOWER: u8 = 2;
+const IMMUTABLE: u8 = 4;
+/// Row of `M` that is (numerically) zero: never enters the working set.
+const ZERO_ROW: u8 = 8;
+/// Equality detected from `bl == bu`.
+const AUTO_EQ: u8 = 16;
+/// Dependent on the working set: not a blocking constraint (proximal step).
+const SET_ASIDE: u8 = 32;
+
+const NONE: usize = usize::MAX;
+const INF: f64 = 1e30;
+const REFINE_PIVOT: f64 = 1e-6;
+const PIVOT_REFINE_GAIN: f64 = 1e2;
+const PIVOT_REFINE_DECREASE: f64 = 0.1;
+const ADD_NOISE_GAIN: f64 = 10.0;
+const REFINE_COND: f64 = 1e6;
+const REFINE_GAIN: f64 = 1e3;
+
+#[inline(always)]
+fn arsum(x: usize) -> usize {
+    x * (x + 1) / 2
+}
+
+#[inline(always)]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (x, y) in (&mut ca).zip(&mut cb) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+        s0 += x * y;
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+/// `y ← y − a·x`
+#[inline(always)]
+fn axmy(y: &mut [f64], a: f64, x: &[f64]) {
+    for (yi, xi) in y.iter_mut().zip(x) {
+        *yi -= a * xi;
+    }
+}
+
+/// `x ← L⁻ᵀ x` for the packed unit lower triangular `L` (leading `n` rows).
+#[inline]
+fn solve_lt(l: &[f64], x: &mut [f64], n: usize) {
+    for i in (1..n).rev() {
+        let xi = x[i];
+        let li = &l[arsum(i)..arsum(i) + i];
+        axmy(&mut x[..i], xi, li);
+    }
+}
+
+/// `out ← M x` for the row-major `M` with rows of length `n` (four rows at
+/// a time, to reuse `x`).
+fn mat_vec(mm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
+    if n == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let x = &x[..n];
+    let mut rows = mm.chunks_exact(4 * n);
+    let mut o4 = out.chunks_exact_mut(4);
+    for (blk, o) in (&mut rows).zip(&mut o4) {
+        let (m0, rest) = blk.split_at(n);
+        let (m1, rest) = rest.split_at(n);
+        let (m2, m3) = rest.split_at(n);
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..n {
+            let xk = x[k];
+            s0 += m0[k] * xk;
+            s1 += m1[k] * xk;
+            s2 += m2[k] * xk;
+            s3 += m3[k] * xk;
+        }
+        o[0] = s0;
+        o[1] = s1;
+        o[2] = s2;
+        o[3] = s3;
+    }
+    for (row, o) in rows.remainder().chunks_exact(n).zip(o4.into_remainder()) {
+        *o = dot(row, x);
+    }
+}
+
+/// As [`mat_vec`], with row `i` nonzero in its first `ext[i]` entries only
+/// (and `x` used up to its length): rows that end early (e.g. the staircase
+/// `M` of an OCP) cost less.
+fn mat_vec_ext(mm: &[f64], n: usize, ext: &[usize], x: &[f64], out: &mut [f64]) {
+    let m = out.len();
+    let xl = x.len().min(n);
+    let mut i = 0;
+    while i + 4 <= m {
+        let e = ext[i..i + 4].iter().copied().max().unwrap_or(0).min(xl);
+        let base = i * n;
+        let m0 = &mm[base..base + e];
+        let m1 = &mm[base + n..base + n + e];
+        let m2 = &mm[base + 2 * n..base + 2 * n + e];
+        let m3 = &mm[base + 3 * n..base + 3 * n + e];
+        let x = &x[..e];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..e {
+            let xk = x[k];
+            s0 += m0[k] * xk;
+            s1 += m1[k] * xk;
+            s2 += m2[k] * xk;
+            s3 += m3[k] * xk;
+        }
+        out[i] = s0;
+        out[i + 1] = s1;
+        out[i + 2] = s2;
+        out[i + 3] = s3;
+        i += 4;
+    }
+    while i < m {
+        let e = ext[i].min(xl);
+        out[i] = dot(&mm[i * n..i * n + e], &x[..e]);
+        i += 1;
+    }
+}
+
+/// Whether two slices hold the same bit patterns (as a comparison of the
+/// values, except that `0.0` and `-0.0` differ and equal NaNs are the
+/// same). Much faster than `==` on long slices, which cannot be vectorised.
+pub fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        let mut acc = 0u64;
+        for i in 0..8 {
+            acc |= x[i].to_bits() ^ y[i].to_bits();
+        }
+        if acc != 0 {
+            return false;
+        }
+    }
+    ra.iter().zip(rb).all(|(p, q)| p.to_bits() == q.to_bits())
+}
+
+/// Whether every entry is finite (eight entries per branch).
+pub fn all_finite(a: &[f64]) -> bool {
+    const EXP: u64 = 0x7ff0_0000_0000_0000;
+    let chunks = a.chunks_exact(8);
+    let rest = chunks.remainder();
+    for x in chunks {
+        let mut bad = false;
+        for v in x {
+            bad |= v.to_bits() & EXP == EXP;
+        }
+        if bad {
+            return false;
+        }
+    }
+    rest.iter().all(|v| v.is_finite())
+}
+
+/// Solver settings (DAQP's defaults).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub primal_tol: f64,
+    pub dual_tol: f64,
+    pub zero_tol: f64,
+    pub pivot_tol: f64,
+    pub progress_tol: f64,
+    pub cycle_tol: usize,
+    pub iter_limit: usize,
+    pub fval_bound: f64,
+    pub sing_tol: f64,
+    pub refactor_tol: f64,
+    /// Block exchanges (see [`Daqp::solve`]): 0 disables them, otherwise
+    /// the number of block iterations that may fail to reduce the
+    /// violation before the plain one-at-a-time iterations take over.
+    pub block_patience: usize,
+    /// Upper limit on block iterations per solve.
+    pub block_limit: usize,
+    /// A block iteration adds only the violated constraints whose
+    /// violation is at least this fraction of the largest one (0: all).
+    /// Fewer additions per iteration make the block phase stall less often
+    /// on problems where many constraints are violated at once.
+    pub block_add_frac: f64,
+    /// Proximal regularisation for a singular `H` (DAQP's `eps_prox`): the
+    /// magnitude is used, and raised to `sqrt(zero_tol)·max|H_ii|` if it is
+    /// smaller. A positive definite `H` is solved without it.
+    pub eps_prox: f64,
+    /// Bound on the stationarity residual `eps·‖x − x_prev‖∞` at which the
+    /// proximal iterations stop; negative selects it automatically (1e-6,
+    /// scaled up with a linear cost above 1e4).
+    pub eta_prox: f64,
+    /// Keep columns of `M Mᵀ` between solves while the matrices stay the
+    /// same (from the second solve on): a constraint that enters the
+    /// working set then needs no products with `M`, and the block phase
+    /// scans the constraints in `m·|W|` instead of `m·n`.
+    pub gram_cache: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            primal_tol: 1e-6,
+            dual_tol: 1e-12,
+            zero_tol: 1e-11,
+            pivot_tol: 1e-8,
+            progress_tol: 1e-14,
+            cycle_tol: 10,
+            iter_limit: 10000,
+            fval_bound: INF,
+            sing_tol: 3.7e-11,
+            refactor_tol: 1e-9,
+            block_patience: 0,
+            block_limit: 50,
+            block_add_frac: 0.0,
+            gram_cache: true,
+            eps_prox: -1e-6,
+            eta_prox: -1.0,
+        }
+    }
+}
+
+/// Outcome of a setup, update or solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Optimal,
+    /// Optimal up to rounding: cycling forced constraints to be added only
+    /// above the rounding level, and a hard constraint is violated by more
+    /// than `primal_tol`.
+    OptimalInexact,
+    Infeasible,
+    Cycle,
+    IterLimit,
+    /// `H` is not positive semidefinite (or not finite).
+    NonConvex,
+    /// The objective is unbounded below on the feasible set (only met with
+    /// a singular `H`).
+    Unbounded,
+    /// The equality constraints are linearly dependent and inconsistent
+    /// beyond what could be certified as infeasible.
+    OverdeterminedInitial,
+}
+
+impl Exit {
+    pub fn is_solved(self) -> bool {
+        matches!(self, Exit::Optimal | Exit::OptimalInexact)
+    }
+}
+
+/// Counters of the latest solve.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    /// One-at-a-time iterations (DAQP's iteration count).
+    pub iterations: usize,
+    /// Block iterations (0 unless block exchanges are enabled).
+    pub block_iterations: usize,
+    /// Constraints added or removed by block iterations.
+    pub block_changes: usize,
+    /// Whether the block phase handed over to the plain iterations before
+    /// reaching the optimum.
+    pub block_fallback: bool,
+    /// Scans of all constraints (`M u` products).
+    pub scans: usize,
+    /// Proximal (outer) iterations; 0 for a positive definite `H`.
+    pub prox_iterations: usize,
+    /// Scans done with cached columns of `M Mᵀ` instead.
+    pub gram_scans: usize,
+    /// Columns of `M Mᵀ` that had to be computed.
+    pub gram_misses: usize,
+}
+
+/// Workspace of the solver. Keeps the LDP, the working set and its LDLᵀ
+/// factors between solves.
+#[derive(Debug, Clone, Default)]
+pub struct Daqp {
+    pub settings: Settings,
+    n: usize,
+    m: usize,
+    // Problem data (copies; needed to refine and check the solution)
+    a: Vec<f64>,
+    bu: Vec<f64>,
+    bl: Vec<f64>,
+    // LDP
+    rinv: Vec<f64>,   // packed upper triangular, row i holds columns i..n
+    mm: Vec<f64>,     // M = A Rinv, rows normalised (m x n)
+    mext: Vec<usize>, // row i of M is zero after its first mext[i] entries
+    v_zero: bool,     // v == 0 (f == 0, e.g. a least-distance problem)
+    scaling: Vec<f64>,
+    v: Vec<f64>,
+    dupper: Vec<f64>,
+    dlower: Vec<f64>,
+    sense: Vec<u8>,
+    ill_conditioned: bool,
+    pending_activate: bool,
+    ready: bool,
+    // Iterates
+    x: Vec<f64>,
+    u: Vec<f64>,
+    lam: Vec<f64>,
+    lam_star: Vec<f64>,
+    mu: Vec<f64>,
+    fval: f64,
+    // LDL' of M_W M_W'
+    l: Vec<f64>,
+    d: Vec<f64>,
+    xldl: Vec<f64>,
+    zldl: Vec<f64>,
+    scratch: Vec<f64>,
+    scratch2: Vec<f64>,
+    reuse_ind: usize,
+    ws: Vec<usize>,
+    n_active: usize,
+    sing_ind: usize,
+    noise_floor: bool,
+    stats: Stats,
+    block_rm: Vec<usize>,
+    block_cand: Vec<(f64, usize, bool)>,
+    // Scratch of rebuild_working_set / refactor_tail: the candidates
+    rb_ids: Vec<usize>,
+    rb_tail: Vec<(usize, bool)>,
+    // Target marks for set_working_set (0 none, 1 upper, 2 lower)
+    ws_mark: Vec<u8>,
+    // Cached columns of M M' (slot -> column of length m)
+    gram: Vec<f64>,
+    gram_slot: Vec<usize>,
+    gram_owner: Vec<usize>,
+    gram_hand: usize,
+    gram_full: bool,
+    solves_since_matrices: usize,
+    // Proximal method (singular H): shift, copies of H and f, previous x
+    prox_eps: f64,
+    // Reuse of the rows of M across update_matrices: previous inverse
+    // factor, columns of the nonzeros of each row of A (bit sets, `mw`
+    // words per row) and whether the previous M is valid.
+    rinv_prev: Vec<f64>,
+    a_nz: Vec<u64>,
+    r_dirty: Vec<u64>,
+    m_valid: bool,
+    row_dirty: Vec<bool>,
+    /// Last nonzero column of each row of R (then of its inverse)
+    rext: Vec<usize>,
+    last_iterations: usize,
+    hh: Vec<f64>,
+    hmax: f64,
+    f: Vec<f64>,
+    xold: Vec<f64>,
+    pd: Vec<f64>,
+    phd: Vec<f64>,
+}
+
+impl Daqp {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            sing_ind: NONE,
+            ..Default::default()
+        }
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+    pub fn m(&self) -> usize {
+        self.m
+    }
+    /// Whether a problem is set up (and the next solve can hot start).
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    /// Primal solution of the latest solve.
+    pub fn x(&self) -> &[f64] {
+        &self.x
+    }
+    /// Indices of the constraints in the working set.
+    pub fn working_set(&self) -> &[usize] {
+        &self.ws[..self.n_active]
+    }
+    /// Whether constraint `id` is (if active) at its lower bound.
+    pub fn active_at_lower(&self, id: usize) -> bool {
+        self.sense.get(id).is_some_and(|s| s & LOWER != 0)
+    }
+    /// Multipliers of the latest solve (length `m`): positive at an upper
+    /// bound, negative at a lower bound.
+    pub fn multipliers(&self, out: &mut [f64]) {
+        out[..self.m].fill(0.0);
+        for i in 0..self.n_active {
+            let id = self.ws[i];
+            let lam = self.lam_star[i];
+            let s = self.sense[id];
+            let wrong = if s & LOWER != 0 { lam > 0.0 } else { lam < 0.0 };
+            out[id] = if s & IMMUTABLE == 0 && wrong {
+                0.0
+            } else {
+                lam
+            };
+        }
+    }
+
+    /// Forget the working set (the next solve starts cold); the LDP stays.
+    pub fn deactivate(&mut self) {
+        for i in 0..self.m {
+            if self.sense[i] & IMMUTABLE == 0 {
+                self.sense[i] &= !ACTIVE;
+            }
+        }
+        self.reset_workspace();
+        self.pending_activate = true;
+    }
+
+    /// Start the next solve from a given working set, e.g. one predicted
+    /// for the new data (call after [`update_vectors`]). `ids` are
+    /// constraint indices, `lower[k]` whether `ids[k]` is active at its
+    /// lower bound. Equalities stay active whatever is passed. Only the
+    /// difference to the current working set is applied: constraints not in
+    /// `ids` leave, the missing ones enter (with the LDLᵀ factors updated
+    /// for each), so a target close to the hot-start set costs little.
+    /// Constraints that would make the working set singular, or exceed `n`
+    /// active, are skipped. Returns the number of removals and additions.
+    ///
+    /// [`update_vectors`]: Daqp::update_vectors
+    pub fn set_working_set(&mut self, ids: &[usize], lower: &[bool]) -> usize {
+        if !self.ready {
+            return 0;
+        }
+        let (n, m) = (self.n, self.m);
+        for (k, &id) in ids.iter().enumerate() {
+            if id < m {
+                self.ws_mark[id] = if lower.get(k).copied().unwrap_or(false) {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+        let mut changes = 0;
+        // Remove from the back: dropping the last rows of L is free. A
+        // pivot swap can move an unchecked constraint behind the cursor, so
+        // repeat until a pass removes nothing.
+        loop {
+            let before = changes;
+            let mut i = self.n_active;
+            while i > 0 {
+                i -= 1;
+                let id = self.ws[i];
+                let s = self.sense[id];
+                if s & IMMUTABLE != 0 {
+                    continue;
+                }
+                let want = self.ws_mark[id];
+                let is_lower = s & LOWER != 0;
+                if want == 0 || (want == 2) != is_lower {
+                    self.remove_constraint(i);
+                    changes += 1;
+                    if self.sing_ind != NONE {
+                        // Numerically singular after the removal: rebuild.
+                        self.sing_ind = NONE;
+                        for j in 0..m {
+                            if self.sense[j] & IMMUTABLE == 0 {
+                                self.sense[j] &= !ACTIVE;
+                            }
+                        }
+                        self.reset_workspace();
+                        let _ = self.activate_constraints();
+                        i = self.n_active;
+                    }
+                }
+            }
+            if changes == before {
+                break;
+            }
+        }
+        for (k, &id) in ids.iter().enumerate() {
+            if id >= m {
+                continue;
+            }
+            let s = self.sense[id];
+            if s & (ACTIVE | ZERO_ROW | IMMUTABLE) != 0 || self.ws_mark[id] == 0 {
+                continue;
+            }
+            if self.n_active >= n {
+                break;
+            }
+            let lo = lower.get(k).copied().unwrap_or(false);
+            if lo {
+                self.sense[id] |= LOWER;
+            } else {
+                self.sense[id] &= !LOWER;
+            }
+            self.add_constraint(id, if lo { -1.0 } else { 1.0 });
+            changes += 1;
+            if self.sing_ind != NONE {
+                self.drop_singular_last();
+            }
+        }
+        for &id in ids {
+            if id < m {
+                self.ws_mark[id] = 0;
+            }
+        }
+        changes
+    }
+
+    /// As [`Daqp::set_working_set`], but factorises `M_W M_Wᵀ` of the new
+    /// working set at once (a dense LDLᵀ from the cached `M Mᵀ`, constraints
+    /// with a pivot below `pivot_tol` skipped) instead of updating the
+    /// factors one constraint at a time: faster when most of the set
+    /// changes, e.g. when it moves one stage in MPC. Needs all of `M Mᵀ`
+    /// ([`Daqp::precompute_gram`]); otherwise, or with equalities in the
+    /// working set, it falls back on [`Daqp::set_working_set`]. Returns the
+    /// size of the new working set.
+    pub fn rebuild_working_set(&mut self, ids: &[usize], lower: &[bool]) -> usize {
+        if !self.ready || !self.gram_full || self.sing_ind != NONE {
+            return self.set_working_set(ids, lower);
+        }
+        if self.ws[..self.n_active]
+            .iter()
+            .any(|&id| self.sense[id] & IMMUTABLE != 0)
+        {
+            return self.set_working_set(ids, lower);
+        }
+        let mut tail = std::mem::take(&mut self.rb_tail);
+        tail.clear();
+        tail.extend(
+            ids.iter()
+                .enumerate()
+                .map(|(k, &id)| (id, lower.get(k).copied().unwrap_or(false))),
+        );
+        self.refactor_tail(0, &tail);
+        self.rb_tail = tail;
+        self.n_active
+    }
+
+    /// Keep the first `p` constraints of the working set (and their rows of
+    /// the factors), replace the rest by `tail` (id, at lower) and factorise
+    /// the new rows at once from the cached `M Mᵀ` (needs `gram_full` and
+    /// no equality after position `p`): the new rows against the kept ones
+    /// by forward substitution, then a dense LDLᵀ of the Schur complement,
+    /// skipping a constraint whose pivot is below `pivot_tol` and keeping at
+    /// most `n` in all. Multipliers of the new rows are set to ±1 (their
+    /// side), as for a warm start.
+    fn refactor_tail(&mut self, p: usize, tail: &[(usize, bool)]) {
+        let (n, m) = (self.n, self.m);
+        debug_assert!(self.gram_full && p <= self.n_active);
+        for i in p..self.n_active {
+            let id = self.ws[i];
+            self.sense[id] &= !ACTIVE;
+        }
+        self.n_active = p;
+        self.sing_ind = NONE;
+        self.reuse_ind = self.reuse_ind.min(p);
+        // Candidates (no duplicates, no zero rows or equalities)
+        let mut cand = std::mem::take(&mut self.rb_ids);
+        cand.clear();
+        for &(id, lo) in tail {
+            if id >= m || self.sense[id] & (ACTIVE | ZERO_ROW | IMMUTABLE) != 0 {
+                continue;
+            }
+            self.sense[id] |= ACTIVE;
+            if lo {
+                self.sense[id] |= LOWER;
+            } else {
+                self.sense[id] &= !LOWER;
+            }
+            cand.push(id);
+        }
+        // Append the candidates one by one, each row of L by forward
+        // substitution against the rows before it (row-wise Crout, the same
+        // arithmetic as update_ldl_add, without its pivoting and refinement).
+        let tol = self.settings.pivot_tol;
+        let mut r = p;
+        for &id in &cand {
+            if r >= n {
+                self.sense[id] &= !ACTIVE;
+                continue;
+            }
+            let col = &self.gram[id * m..(id + 1) * m]; // gram_full: slot == id
+            let base = arsum(r);
+            let (prev, new) = self.l.split_at_mut(base);
+            let z = &mut new[..r];
+            let mut disp = 0;
+            for q in 0..r {
+                let v = col[self.ws[q]] - dot(&prev[disp..disp + q], &z[..q]);
+                z[q] = v;
+                disp += q + 1;
+            }
+            let mut dr = col[id];
+            for q in 0..r {
+                let zq = z[q];
+                let lq = zq / self.d[q];
+                z[q] = lq;
+                dr -= zq * lq;
+            }
+            if dr.is_nan() || dr < tol {
+                self.sense[id] &= !ACTIVE;
+                continue;
+            }
+            self.ws[r] = id;
+            self.d[r] = dr;
+            self.lam[r] = if self.sense[id] & LOWER != 0 {
+                -1.0
+            } else {
+                1.0
+            };
+            r += 1;
+        }
+        self.n_active = r;
+        self.rb_ids = cand;
+    }
+
+    /// Set up a new problem (cold). `h` is `n x n`, `a` is `m x n`, both
+    /// row-major.
+    pub fn setup(
+        &mut self,
+        n: usize,
+        m: usize,
+        h: &[f64],
+        f: &[f64],
+        a: &[f64],
+        bu: &[f64],
+        bl: &[f64],
+    ) -> Result<(), Exit> {
+        self.ready = false;
+        self.n = n;
+        self.m = m;
+        let cap = n + 2;
+        self.a.resize(m * n, 0.0);
+        self.bu.resize(m, 0.0);
+        self.bl.resize(m, 0.0);
+        self.rinv.resize(arsum(n), 0.0);
+        self.m_valid = false;
+        self.rext.clear();
+        self.rext.resize(n, 0);
+        self.mm.resize(m * n, 0.0);
+        self.mext.clear();
+        self.mext.resize(m, n);
+        self.scaling.resize(m, 1.0);
+        self.v.resize(n, 0.0);
+        self.dupper.resize(m, 0.0);
+        self.dlower.resize(m, 0.0);
+        self.sense.clear();
+        self.sense.resize(m, 0);
+        self.x.resize(n, 0.0);
+        self.u.resize(n, 0.0);
+        self.lam.resize(cap, 0.0);
+        self.lam_star.resize(cap, 0.0);
+        self.mu.resize(m, 0.0);
+        self.l.resize(arsum(cap) + 2 * cap, 0.0);
+        self.d.resize(cap, 0.0);
+        self.xldl.resize(cap.max(n), 0.0);
+        self.zldl.resize(cap.max(n), 0.0);
+        self.scratch.resize(cap.max(n), 0.0);
+        self.scratch2.resize(cap.max(n), 0.0);
+        self.ws.resize(cap, 0);
+        self.ws_mark.clear();
+        self.ws_mark.resize(m, 0);
+        self.gram_slot.clear();
+        self.gram_slot.resize(m, NONE);
+        self.gram_owner.clear();
+        self.reset_workspace();
+        self.update_matrices(h, a)?;
+        self.update_vectors(f, bu, bl)?;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// New `H` and `A` (same dimensions). The constraints of the previous
+    /// working set are activated again once [`update_vectors`], which has
+    /// to follow, is called.
+    ///
+    /// [`update_vectors`]: Daqp::update_vectors
+    pub fn update_matrices(&mut self, h: &[f64], a: &[f64]) -> Result<(), Exit> {
+        let (n, m) = (self.n, self.m);
+        self.ready = false;
+        self.solves_since_matrices = 0;
+        self.gram_full = false;
+        if !self.gram_owner.is_empty() {
+            self.gram_slot.fill(NONE);
+            self.gram_owner.clear();
+        }
+        // Rows of A that changed (all of them after a setup), and the columns
+        // of their nonzeros
+        let mw = n.div_ceil(64).max(1);
+        let reuse = std::mem::replace(&mut self.m_valid, false);
+        self.a_nz.resize(m * mw, 0);
+        self.row_dirty.clear();
+        self.row_dirty.resize(m, true);
+        for row in 0..m {
+            let (new, old) = (
+                &a[row * n..(row + 1) * n],
+                &mut self.a[row * n..(row + 1) * n],
+            );
+            if reuse && same_bits(new, old) {
+                self.row_dirty[row] = false;
+                continue;
+            }
+            old.copy_from_slice(new);
+            let nz = &mut self.a_nz[row * mw..(row + 1) * mw];
+            nz.fill(0);
+            for (k, &v) in new.iter().enumerate() {
+                nz[k / 64] |= u64::from(v != 0.0) << (k % 64);
+            }
+        }
+        // R (upper Cholesky factor of H), in place in the packed rinv. A
+        // singular H is shifted by eps I (and solved by proximal iterations).
+        let off = |i: usize| (2 * n - i - 1) * i / 2; // rinv[off(i) + j] = R[i][j], j >= i
+        let zero_tol = self.settings.zero_tol;
+        let hmax = (0..n).map(|i| h[i * n + i].abs()).fold(0.0, f64::max);
+        if !all_finite(&h[..n * n]) {
+            return Err(Exit::NonConvex);
+        }
+        let mut eps = 0.0;
+        let mut tries = 0;
+        loop {
+            let r = &mut self.rinv;
+            for i in 0..n {
+                r[off(i) + i] = h[i * n + i] + eps;
+                for j in i + 1..n {
+                    r[off(i) + j] = 0.5 * (h[i * n + j] + h[j * n + i]);
+                }
+            }
+            let (mut min_piv, mut max_piv) = (f64::INFINITY, 0.0f64);
+            let mut ok = true;
+            for i in 0..n {
+                let tail = &mut r[off(i) + i..];
+                let piv = tail[0];
+                if piv.is_nan() || piv <= zero_tol {
+                    ok = false;
+                    break;
+                }
+                min_piv = min_piv.min(piv);
+                max_piv = max_piv.max(piv);
+                let piv = piv.sqrt();
+                tail[0] = piv;
+                let inv = 1.0 / piv;
+                for x in tail[1..n - i].iter_mut() {
+                    *x *= inv;
+                }
+                // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i,
+                // over the nonzero extent of row i only (a block diagonal or
+                // banded H keeps its structure).
+                let (ri, rest) = tail.split_at_mut(n - i);
+                let ext = ri.iter().rposition(|&x| x != 0.0).unwrap_or(0) + i;
+                self.rext[i] = ext;
+                let mut start = 0;
+                for k in i + 1..=ext {
+                    let rik = ri[k - i];
+                    let len = n - k;
+                    if rik != 0.0 {
+                        axmy(
+                            &mut rest[start..start + ext + 1 - k],
+                            rik,
+                            &ri[k - i..=ext - i],
+                        );
+                    }
+                    start += len;
+                }
+            }
+            let rel = if eps > 0.0 { zero_tol.sqrt() } else { zero_tol };
+            if ok && min_piv > rel * max_piv {
+                break;
+            }
+            if eps == 0.0 {
+                eps = self.settings.eps_prox.abs().max(zero_tol.sqrt() * hmax);
+                if eps <= 0.0 {
+                    return Err(Exit::NonConvex);
+                }
+            } else {
+                tries += 1;
+                if tries > 16 {
+                    return Err(Exit::NonConvex);
+                }
+                eps *= 2.0;
+            }
+        }
+        self.prox_eps = eps;
+        self.hmax = hmax;
+        if eps > 0.0 {
+            self.hh.clear();
+            self.hh.extend_from_slice(&h[..n * n]);
+            self.xold.resize(n, 0.0);
+            self.pd.resize(n, 0.0);
+            self.phd.resize(n, 0.0);
+        }
+        let r = &mut self.rinv;
+        // Invert R in place (upper triangular, row by row from the bottom):
+        // Rinv[i][i] = 1/R[i][i]; Rinv[i][j] = -(sum_{k=i+1..=j} R[i][k] Rinv[k][j]) / R[i][i]
+        for i in (0..n).rev() {
+            let (cur, below) = r.split_at_mut(off(i) + n);
+            let ri = &mut cur[off(i) + i..]; // R[i][i..n]
+            let inv = 1.0 / ri[0];
+            let sc = &mut self.scratch[..n];
+            // sc[j] = sum_k R[i][k] Rinv[k][j], over the nonzeros of row i of
+            // R; rext[k] is the last nonzero of row k of the inverse, k > i.
+            let ext_r = self.rext[i];
+            let mut ext = i;
+            for k in i + 1..=ext_r {
+                if ri[k - i] != 0.0 {
+                    ext = ext.max(self.rext[k]);
+                }
+            }
+            sc[i..=ext].fill(0.0);
+            let mut start = 0;
+            for k in i + 1..=ext_r {
+                let rik = ri[k - i];
+                if rik != 0.0 {
+                    let e = self.rext[k];
+                    axmy(&mut sc[k..=e], -rik, &below[start..start + e + 1 - k]);
+                }
+                start += n - k;
+            }
+            ri[0] = inv;
+            for j in i + 1..=ext {
+                ri[j - i] = -sc[j] * inv;
+            }
+            ri[ext + 1 - i..n - i].fill(0.0);
+            self.rext[i] = ext;
+        }
+        // Conditioning estimate: cond(H) >= max (H^-1)_ii * max H_ii
+        let (mut hinv_max, mut hmax) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let row = &r[off(i) + i..off(i) + n];
+            hinv_max = hinv_max.max(dot(row, row));
+            hmax = hmax.max(h[i * n + i] + eps);
+        }
+        self.ill_conditioned = hinv_max * hmax > REFINE_COND;
+
+        // Rows of the inverse factor that changed
+        self.r_dirty.clear();
+        self.r_dirty.resize(mw, 0);
+        if reuse && self.rinv_prev.len() == r.len() {
+            for k in 0..n {
+                let rng = off(k) + k..off(k) + n;
+                if !same_bits(&r[rng.clone()], &self.rinv_prev[rng]) {
+                    self.r_dirty[k / 64] |= 1 << (k % 64);
+                }
+            }
+        } else {
+            self.r_dirty.fill(u64::MAX);
+        }
+        self.rinv_prev.clear();
+        self.rinv_prev.extend_from_slice(r);
+
+        // M = A Rinv, normalised; a row is kept if neither its row of A nor
+        // a row of the inverse factor that it uses has changed.
+        for row in 0..m {
+            if !self.row_dirty[row]
+                && self.a_nz[row * mw..(row + 1) * mw]
+                    .iter()
+                    .zip(&self.r_dirty)
+                    .all(|(a, d)| a & d == 0)
+            {
+                continue;
+            }
+            let ar = &self.a[row * n..(row + 1) * n];
+            let mr = &mut self.mm[row * n..(row + 1) * n];
+            mr.fill(0.0);
+            for k in 0..n {
+                let ak = ar[k];
+                if ak != 0.0 {
+                    let e = self.rext[k];
+                    axmy(&mut mr[k..=e], -ak, &r[off(k) + k..=off(k) + e]);
+                }
+            }
+            let nrm2 = dot(mr, mr);
+            // Keep the working-set marks (a row that was zero starts afresh)
+            let old = self.sense[row];
+            let base = if old & ZERO_ROW != 0 { 0 } else { old };
+            if nrm2 < zero_tol {
+                self.scaling[row] = 1.0;
+                self.sense[row] = ZERO_ROW | IMMUTABLE;
+            } else {
+                let s = 1.0 / nrm2.sqrt();
+                self.scaling[row] = s;
+                for x in mr.iter_mut() {
+                    *x *= s;
+                }
+                self.sense[row] = base;
+            }
+        }
+        for row in 0..m {
+            let r = &self.mm[row * n..(row + 1) * n];
+            self.mext[row] = r.iter().rposition(|&x| x != 0.0).map_or(0, |p| p + 1);
+        }
+        self.m_valid = true;
+        self.reset_workspace();
+        self.pending_activate = true;
+        Ok(())
+    }
+
+    /// New `f`, `bu`, `bl`. With unchanged matrices the working set and its
+    /// factors are kept.
+    pub fn update_vectors(&mut self, f: &[f64], bu: &[f64], bl: &[f64]) -> Result<(), Exit> {
+        let (n, m) = (self.n, self.m);
+        self.ready = false;
+        self.bu.copy_from_slice(&bu[..m]);
+        self.bl.copy_from_slice(&bl[..m]);
+        self.f.clear();
+        self.f.extend_from_slice(&f[..n]);
+        // Bounds: trivially infeasible, zero rows, equalities
+        let (ptol, ztol) = (self.settings.primal_tol, self.settings.zero_tol);
+        for i in 0..m {
+            let s = self.sense[i];
+            if s & ZERO_ROW != 0 {
+                if bl[i] > ptol || bu[i] < -ptol {
+                    return Err(Exit::Infeasible);
+                }
+                continue;
+            }
+            let diff = bu[i] - bl[i];
+            if diff < -ptol {
+                return Err(Exit::Infeasible);
+            } else if diff < ztol {
+                if s & AUTO_EQ == 0 || s & ACTIVE == 0 {
+                    self.pending_activate = true;
+                }
+                self.sense[i] |= ACTIVE | IMMUTABLE | AUTO_EQ;
+            } else if s & AUTO_EQ != 0 {
+                self.sense[i] &= !(ACTIVE | IMMUTABLE | AUTO_EQ);
+                self.pending_activate = true;
+            }
+        }
+        // v = R'^-1 f = Rinv' f
+        let off = |i: usize| (2 * n - i - 1) * i / 2;
+        self.v.fill(0.0);
+        for j in 0..n {
+            let fj = f[j];
+            if fj != 0.0 {
+                axmy(&mut self.v[j..], -fj, &self.rinv[off(j) + j..off(j) + n]);
+            }
+        }
+        // d = S b + M v
+        self.reuse_ind = 0;
+        self.v_zero = self.v.iter().all(|&x| x == 0.0);
+        for i in 0..m {
+            let mv = if self.v_zero {
+                0.0
+            } else {
+                dot(&self.mm[i * n..i * n + self.mext[i]], &self.v)
+            };
+            self.dupper[i] = bu[i] * self.scaling[i] + mv;
+            self.dlower[i] = bl[i] * self.scaling[i] + mv;
+        }
+        if self.pending_activate || self.n_active == 0 {
+            self.reset_workspace();
+            self.activate_constraints()?;
+            self.pending_activate = false;
+        }
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Solve the problem that is set up, starting from the current working
+    /// set. With `settings.block_patience > 0` the solve first tries block
+    /// exchanges (all multipliers of the wrong sign leave, all violated
+    /// constraints enter, per iteration) and falls back on the plain
+    /// iterations, from the working set that was reached, when the
+    /// violation stops decreasing.
+    pub fn solve(&mut self) -> Exit {
+        self.stats = Stats::default();
+        if !self.ready {
+            return Exit::Infeasible;
+        }
+        self.noise_floor = false;
+        let mut exit = if self.prox_eps > 0.0 {
+            self.prox()
+        } else {
+            let e = self.inner_solve();
+            if e.is_solved() {
+                self.ldp2qp_solution();
+            }
+            e
+        };
+        if exit.is_solved() {
+            self.refine_primal();
+            if self.noise_floor && self.violates_hard() {
+                exit = Exit::OptimalInexact;
+            }
+        }
+        self.solves_since_matrices += 1;
+        exit
+    }
+
+    fn inner_solve(&mut self) -> Exit {
+        if self.settings.block_patience > 0 && self.block_phase() {
+            Exit::Optimal
+        } else {
+            self.ldp()
+        }
+    }
+
+    /// The shift of `H` in use: 0 for a positive definite `H`, otherwise
+    /// the problem is solved by proximal iterations on `H + eps I`.
+    pub fn prox_eps(&self) -> f64 {
+        self.prox_eps
+    }
+
+    // ─── Proximal iterations for a singular H (daqp_prox) ───────────────
+    //
+    // x_{k+1} = argmin ½x'Hx + f'x + eps/2 ‖x − x_k‖² over the constraints,
+    // each an LDP with the factors of H + eps I and v = R'⁻¹(f − eps x_k).
+    // The fixed point solves the original problem; the latest x (kept
+    // between solves) is the first centre. When the working set did not
+    // change, x is moved along the step x_{k+1} − x_k to the minimiser of
+    // the original objective or to the first blocking constraint.
+    // Not ported: the semi-proximal variant for diagonal H, the adaptive
+    // eps and the projected (face) steps.
+
+    fn prox(&mut self) -> Exit {
+        let (n, m) = (self.n, self.m);
+        let eps = self.prox_eps;
+        if !self.x.iter().all(|v| v.is_finite()) {
+            self.x.fill(0.0);
+        }
+        let eta = if self.settings.eta_prox < 0.0 {
+            let fmax = self.f.iter().fold(1e4f64, |a, v| a.max(v.abs()));
+            1e-6 * fmax / 1e4
+        } else {
+            self.settings.eta_prox
+        };
+        let tol_stat = eta / eps;
+        let limit = self.settings.iter_limit;
+        let mut s_prev = -1.0;
+        let mut center_relaxed = false;
+        let off = |i: usize| (2 * n - i - 1) * i / 2;
+        while self.stats.iterations < limit && self.stats.prox_iterations < limit {
+            // v = R'^-1 (f - eps x), d = S b + M v
+            self.v.fill(0.0);
+            for j in 0..n {
+                let g = self.f[j] - eps * self.x[j];
+                if g != 0.0 {
+                    axmy(&mut self.v[j..], -g, &self.rinv[off(j) + j..off(j) + n]);
+                }
+            }
+            self.reuse_ind = 0;
+            for i in 0..m {
+                let mv = dot(&self.mm[i * n..(i + 1) * n], &self.v);
+                self.dupper[i] = self.bu[i] * self.scaling[i] + mv;
+                self.dlower[i] = self.bl[i] * self.scaling[i] + mv;
+            }
+            self.xold.copy_from_slice(&self.x);
+            self.stats.prox_iterations += 1;
+            let ch0 = self.stats.block_changes;
+            self.last_iterations = 0;
+            let exit = self.inner_solve();
+            if !exit.is_solved() {
+                return exit;
+            }
+            self.ldp2qp_solution();
+            let unchanged = self.stats.block_changes == ch0 && self.last_iterations <= 1;
+            let converged = self
+                .x
+                .iter()
+                .zip(&self.xold)
+                .all(|(a, b)| (a - b).abs() <= tol_stat);
+            if converged {
+                if center_relaxed {
+                    // Confirm from the iterate of an inner solve
+                    center_relaxed = false;
+                    continue;
+                }
+                return exit;
+            }
+            center_relaxed = false;
+            if !unchanged {
+                s_prev = -1.0;
+            } else if self.n_active < n {
+                match self.prox_step(&mut s_prev) {
+                    Some(moved) => center_relaxed = moved,
+                    None => return Exit::Unbounded,
+                }
+            }
+        }
+        Exit::IterLimit
+    }
+
+    /// Move `x` along `d = x − xold`: to the minimiser of the objective
+    /// along `d`, or to the first blocking constraint, which joins the
+    /// working set. `None` for a descent direction without curvature that
+    /// nothing blocks.
+    fn prox_step(&mut self, s_prev: &mut f64) -> Option<bool> {
+        let (n, m) = (self.n, self.m);
+        let (mut moved, mut skipped, mut first) = (false, false, true);
+        loop {
+            // Step length -g'd / d'Hd
+            for i in 0..n {
+                self.pd[i] = self.x[i] - self.xold[i];
+            }
+            mat_vec(&self.hh, n, &self.pd, &mut self.phd);
+            let mut gd = dot(&self.f, &self.pd) + dot(&self.x, &self.phd);
+            let dhd = dot(&self.pd, &self.phd);
+            let dd = dot(&self.pd, &self.pd);
+            if gd.is_nan() {
+                gd = 0.0;
+            }
+            if gd >= 0.0 {
+                break;
+            }
+            let mut s = if dhd > self.settings.zero_tol * self.hmax * dd {
+                -gd / dhd
+            } else {
+                INF
+            };
+            if first {
+                // Lagged (Barzilai-Borwein) step length
+                let exact = s;
+                if exact < INF && *s_prev >= 0.0 {
+                    s = s_prev.min(2.0 * exact);
+                }
+                *s_prev = if exact < INF { exact } else { -1.0 };
+                first = false;
+            }
+            // First inactive constraint that blocks x + s d
+            let (mut ind, mut lower) = (NONE, false);
+            for i in 0..m {
+                if self.sense[i] & (ACTIVE | IMMUTABLE | SET_ASIDE) != 0 {
+                    continue;
+                }
+                let a = &self.a[i * n..(i + 1) * n];
+                let ad = dot(a, &self.pd);
+                let sb = if ad > 0.0 && self.bu[i] < INF {
+                    (self.bu[i] - dot(a, &self.x)) / ad
+                } else if ad < 0.0 && self.bl[i] > -INF {
+                    (self.bl[i] - dot(a, &self.x)) / ad
+                } else {
+                    continue;
+                };
+                if sb < s {
+                    s = sb;
+                    lower = ad < 0.0;
+                    ind = i;
+                }
+            }
+            if ind == NONE {
+                if s < INF {
+                    axmy(&mut self.x, -s, &self.pd);
+                    moved = true;
+                } else {
+                    return None;
+                }
+                break;
+            }
+            *s_prev = -1.0;
+            if s >= 0.0 {
+                axmy(&mut self.x, -s, &self.pd);
+            }
+            moved = true;
+            if lower {
+                self.sense[ind] |= LOWER;
+            } else {
+                self.sense[ind] &= !LOWER;
+            }
+            self.add_constraint(ind, if lower { -1.0 } else { 1.0 });
+            if self.sing_ind == NONE {
+                break;
+            }
+            // Linearly dependent on the working set: set it aside
+            let id = self.drop_singular_last();
+            self.sense[id] |= SET_ASIDE;
+            skipped = true;
+        }
+        if skipped {
+            for s in self.sense.iter_mut() {
+                *s &= !SET_ASIDE;
+            }
+        }
+        Some(moved)
+    }
+
+    // ─── Main loop (daqp_ldp) ────────────────────────────────────────────
+
+    fn ldp(&mut self) -> Exit {
+        let mut exit = Exit::IterLimit;
+        let mut tried_repair = false;
+        let mut cycle_counter = 0usize;
+        let mut refine_adds = 0;
+        let mut dir_ready = false;
+        let mut best_fval = -1.0;
+        let fval_bound = 2.0 * self.settings.fval_bound;
+        self.noise_floor = false;
+
+        // Clean up a singular working set on entry
+        if self.sing_ind != NONE
+            && self.sing_ind + 1 == self.n_active
+            && self.sense[self.ws[self.sing_ind]] & IMMUTABLE == 0
+        {
+            self.n_active -= 1;
+            let id = self.ws[self.n_active];
+            self.sense[id] &= !ACTIVE;
+            self.sing_ind = NONE;
+            if self.reuse_ind > self.n_active {
+                self.reuse_ind = self.n_active;
+            }
+        }
+
+        let mut iter = 1;
+        while iter < self.settings.iter_limit {
+            if self.sing_ind == NONE {
+                dir_ready = false;
+                self.compute_csp();
+                if !self.remove_blocking() {
+                    // lam_star >= 0: dual feasible
+                    self.compute_primal_and_fval();
+                    if self.fval > fval_bound {
+                        exit = Exit::Infeasible;
+                        break;
+                    }
+                    let mut added = self.add_infeasible();
+                    // A constraint that the working set implies is only added
+                    // for rounding errors in u: drop it and refine u
+                    if added && self.sing_ind != NONE {
+                        if self.implied_last() {
+                            self.drop_singular_last();
+                            let na = self.n_active;
+                            self.lam_star[..na].copy_from_slice(&self.lam[..na]);
+                            self.refine_active();
+                            added = self.add_infeasible();
+                        } else {
+                            dir_ready = true;
+                        }
+                    }
+                    if !added {
+                        // Primal feasible: all KKT conditions hold
+                        let na = self.n_active;
+                        let min_d = self.d[..na].iter().copied().fold(f64::INFINITY, f64::min);
+                        // Truly ill-conditioned LDL': refactor for a better pivot order
+                        if na > 2 && !tried_repair && min_d < self.settings.refactor_tol {
+                            tried_repair = true;
+                            for i in 0..na {
+                                let id = self.ws[i];
+                                if self.dupper[id] - self.dlower[id] > self.settings.zero_tol {
+                                    continue;
+                                }
+                                if self.lam[i] >= 0.0 {
+                                    self.sense[id] &= !LOWER;
+                                } else {
+                                    self.sense[id] |= LOWER;
+                                }
+                            }
+                            self.reset_workspace();
+                            let _ = self.activate_constraints();
+                            iter += 1;
+                            continue;
+                        }
+                        // Near-singular LDL': one step of iterative refinement
+                        if na > 0 && min_d < REFINE_PIVOT && refine_adds < 2 {
+                            self.refine_active();
+                            added = self.add_infeasible();
+                            if added {
+                                refine_adds += 1;
+                            }
+                        }
+                        if !added {
+                            if self.inconsistent_dual() {
+                                exit = Exit::Infeasible;
+                                break;
+                            }
+                            exit = Exit::Optimal;
+                            break;
+                        }
+                    }
+                    // Cycle guard
+                    if self.fval - best_fval < self.settings.progress_tol {
+                        let c = cycle_counter;
+                        cycle_counter += 1;
+                        if c > self.settings.cycle_tol {
+                            if tried_repair {
+                                if self.noise_floor {
+                                    exit = Exit::Cycle;
+                                    break;
+                                }
+                                self.noise_floor = true;
+                            } else {
+                                tried_repair = true;
+                                self.reset_workspace();
+                                let _ = self.activate_constraints();
+                            }
+                            cycle_counter = 0;
+                            best_fval = -1.0;
+                        }
+                    } else {
+                        best_fval = self.fval;
+                        cycle_counter = 0;
+                        refine_adds = 0;
+                    }
+                }
+            } else {
+                // Singular case
+                if !dir_ready {
+                    self.compute_singular_direction();
+                }
+                dir_ready = false;
+                if !self.remove_blocking() {
+                    exit = Exit::Infeasible;
+                    break;
+                }
+            }
+            iter += 1;
+        }
+        self.last_iterations = iter;
+        self.stats.iterations += iter;
+        exit
+    }
+
+    fn reset_workspace(&mut self) {
+        self.sing_ind = NONE;
+        self.n_active = 0;
+        self.reuse_ind = 0;
+    }
+
+    #[inline(always)]
+    fn row(&self, id: usize) -> &[f64] {
+        &self.mm[id * self.n..id * self.n + self.mext[id]]
+    }
+
+    #[inline(always)]
+    fn bound(&self, id: usize) -> f64 {
+        if self.sense[id] & LOWER != 0 {
+            self.dlower[id]
+        } else {
+            self.dupper[id]
+        }
+    }
+
+    /// x = Rinv (u - v); multipliers in the scale of the original problem.
+    fn ldp2qp_solution(&mut self) {
+        let n = self.n;
+        for i in 0..n {
+            self.x[i] = self.u[i] - self.v[i];
+        }
+        Self::apply_rinv(&self.rinv, n, &mut self.x);
+        for i in 0..self.n_active {
+            self.lam_star[i] *= self.scaling[self.ws[i]];
+        }
+    }
+
+    fn apply_rinv(rinv: &[f64], n: usize, y: &mut [f64]) {
+        let mut disp = 0;
+        for i in 0..n {
+            let len = n - i;
+            y[i] = dot(&rinv[disp..disp + len], &y[i..n]);
+            disp += len;
+        }
+    }
+
+    // ─── Working-set changes ─────────────────────────────────────────────
+
+    fn remove_constraint(&mut self, rm_ind: usize) {
+        let id = self.ws[rm_ind];
+        self.sense[id] &= !ACTIVE;
+        self.update_ldl_remove(rm_ind);
+        self.n_active -= 1;
+        let na = self.n_active;
+        self.ws.copy_within(rm_ind + 1..na + 1, rm_ind);
+        self.lam.copy_within(rm_ind + 1..na + 1, rm_ind);
+        if rm_ind < self.reuse_ind {
+            self.reuse_ind = rm_ind;
+        }
+        // The removal can lead to singularity (numerics)
+        if na > 0 && self.d[na - 1] < self.settings.sing_tol {
+            self.sing_ind = na - 1;
+        } else {
+            self.pivot_last();
+        }
+    }
+
+    fn add_constraint(&mut self, add_ind: usize, lam: f64) {
+        self.sense[add_ind] |= ACTIVE;
+        self.update_ldl_add(add_ind);
+        self.ws[self.n_active] = add_ind;
+        self.lam[self.n_active] = lam;
+        self.n_active += 1;
+        self.pivot_last();
+    }
+
+    /// Swap the last two constraints if that gives a better pivot.
+    fn pivot_last(&mut self) {
+        if self.n_active < 2 || self.sing_ind != NONE {
+            return;
+        }
+        let na = self.n_active;
+        let rm_ind = na - 2;
+        if self.d[rm_ind] < self.settings.pivot_tol && self.d[rm_ind] < self.d[na - 1] {
+            let ind_old = self.ws[rm_ind];
+            // Do not swap if it would make the working set singular
+            let l = self.l[arsum(na - 1) + rm_ind];
+            let d_last = self.d[na - 1];
+            if self.d[rm_ind] * d_last < self.settings.sing_tol * (d_last + l * l * self.d[rm_ind])
+            {
+                return;
+            }
+            let lam_old = self.lam[rm_ind];
+            self.remove_constraint(rm_ind);
+            if self.sing_ind != NONE {
+                return;
+            }
+            self.add_constraint(ind_old, lam_old);
+        }
+    }
+
+    fn drop_singular_last(&mut self) -> usize {
+        self.n_active -= 1;
+        let id = self.ws[self.n_active];
+        self.sense[id] &= !(ACTIVE | IMMUTABLE);
+        self.sing_ind = NONE;
+        if self.reuse_ind > self.n_active {
+            self.reuse_ind = self.n_active;
+        }
+        id
+    }
+
+    // ─── LDL' updates ────────────────────────────────────────────────────
+
+    fn update_ldl_add(&mut self, add_ind: usize) {
+        self.sing_ind = NONE;
+        let n = self.n;
+        let k = self.n_active;
+        let ns = arsum(k);
+        let mut sum;
+        if self.gram_on() {
+            // l <- M_W m from the cached column of M M'
+            let m = self.m;
+            let slot = self.gram_col(add_ind);
+            let col = &self.gram[slot * m..(slot + 1) * m];
+            sum = col[add_ind];
+            for i in 0..k {
+                self.l[ns + i] = col[self.ws[i]];
+            }
+        } else {
+            let mi = &self.mm[add_ind * n..(add_ind + 1) * n];
+            sum = dot(mi, mi);
+            for i in 0..k {
+                let id = self.ws[i];
+                self.l[ns + i] = dot(&self.mm[id * n..(id + 1) * n], mi);
+            }
+        }
+        self.d[k] = sum;
+        if k == 0 {
+            if sum < self.settings.sing_tol {
+                self.sing_ind = 0;
+            }
+            return;
+        }
+        // Forward substitution: l <- L \ l
+        {
+            let (prev, new) = self.l.split_at_mut(ns);
+            let mut disp = 0;
+            for i in 0..k {
+                let s = new[i] - dot(&prev[disp..disp + i], &new[..i]);
+                new[i] = s;
+                disp += i + 1;
+            }
+            // l_i <- l_i / d_i,  d_new -= l' D l
+            for i in 0..k {
+                let tmp = new[i];
+                new[i] /= self.d[i];
+                sum -= tmp * new[i];
+            }
+        }
+        self.d[k] = sum;
+        // Refine the pivot if it might be dominated by rounding errors
+        if sum >= self.settings.sing_tol {
+            let min_d = self.d[..k].iter().copied().fold(1.0, f64::min);
+            if k >= n || sum * min_d < PIVOT_REFINE_GAIN * f64::EPSILON {
+                self.refine_pivot(add_ind, ns);
+            }
+        }
+        if self.d[k] < self.settings.sing_tol || k >= n {
+            self.sing_ind = k;
+        }
+    }
+
+    fn update_ldl_remove(&mut self, rm_ind: usize) {
+        let na = self.n_active;
+        if na == rm_ind + 1 {
+            return;
+        }
+        let n_update = na - rm_ind - 1;
+        let l = &mut self.l;
+        let w = &mut self.zldl[rm_ind..];
+        // Remove column rm_ind and move the rows below up: new row i − 1 is
+        // old row i without its entry rm_ind (which goes to w). Packed rows
+        // only move to lower addresses, so the copies may overlap.
+        for (w_count, i) in (rm_ind + 1..na).enumerate() {
+            let old = arsum(i);
+            let new = arsum(i - 1);
+            w[w_count] = l[old + rm_ind];
+            l.copy_within(old..old + rm_ind, new);
+            l.copy_within(old + rm_ind + 1..old + i, new + rm_ind);
+        }
+        // Algorithm C1 in Gill et al. 1974 for the rank-one update
+        let mut alpha = self.d[rm_ind];
+        let mut old_disp = arsum(rm_ind) + rm_ind;
+        let mut i = rm_ind + 1;
+        for j in 0..n_update {
+            let p = w[j];
+            let dbar = self.d[i] + alpha * p * p;
+            self.d[i - 1] = dbar;
+            let beta = p * alpha / dbar;
+            alpha = self.d[i] * alpha / dbar;
+            old_disp += i;
+            let mut nd = old_disp + j;
+            for r in j + 1..n_update {
+                w[r] -= p * l[nd];
+                l[nd] += beta * w[r];
+                nd += rm_ind + r + 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// x <- (L D L')^-1 x for the working set (in xldl).
+    fn solve_working_set(&mut self) {
+        let na = self.n_active;
+        let mut disp = 0;
+        for i in 0..na {
+            let s = self.xldl[i] - dot(&self.l[disp..disp + i], &self.xldl[..i]);
+            self.xldl[i] = s;
+            disp += i + 1;
+        }
+        for i in 0..na {
+            self.xldl[i] /= self.d[i];
+        }
+        solve_lt(&self.l, &mut self.xldl, na);
+    }
+
+    /// y -= M_W' dlam
+    fn sub_working_set_rows(
+        mm: &[f64],
+        n: usize,
+        ext: &[usize],
+        ws: &[usize],
+        dlam: &[f64],
+        y: &mut [f64],
+    ) {
+        for (i, &id) in ws.iter().enumerate() {
+            let e = ext[id];
+            axmy(&mut y[..e], dlam[i], &mm[id * n..id * n + e]);
+        }
+    }
+
+    /// Recompute the new row of L (and its pivot) from an explicit residual.
+    fn refine_pivot(&mut self, add_ind: usize, l_start: usize) {
+        let (k, n) = (self.n_active, self.n);
+        self.reuse_ind = 0; // xldl and zldl are scratch
+        // c = L' \ l
+        self.scratch[..k].copy_from_slice(&self.l[l_start..l_start + k]);
+        self.scratch2[..k].copy_from_slice(&self.l[l_start..l_start + k]);
+        solve_lt(&self.l, &mut self.scratch, k);
+        let mut rr = [0.0; 2];
+        for it in 0..2 {
+            // r = m - M_W' c
+            self.zldl[..n].copy_from_slice(&self.mm[add_ind * n..(add_ind + 1) * n]);
+            Self::sub_working_set_rows(
+                &self.mm,
+                n,
+                &self.mext,
+                &self.ws[..k],
+                &self.scratch,
+                &mut self.zldl,
+            );
+            rr[it] = dot(&self.zldl[..n], &self.zldl[..n]);
+            if it == 1 {
+                break;
+            }
+            for i in 0..k {
+                let id = self.ws[i];
+                self.xldl[i] = -dot(&self.mm[id * n..(id + 1) * n], &self.zldl[..n]);
+            }
+            self.solve_working_set();
+            for i in 0..k {
+                self.scratch[i] -= self.xldl[i];
+            }
+        }
+        if k < n && rr[1] >= PIVOT_REFINE_DECREASE * rr[0] {
+            return; // Nonsingular: keep the original row (untouched in l)
+        }
+        self.d[k] = 0.0;
+        // New row of L: l = L' c
+        for j in 0..k {
+            let mut s = self.scratch[j];
+            for i in j + 1..k {
+                s += self.l[arsum(i) + j] * self.scratch[i];
+            }
+            self.scratch[j] = s;
+        }
+        self.l[l_start..l_start + k].copy_from_slice(&self.scratch[..k]);
+    }
+
+    // ─── Iteration steps ─────────────────────────────────────────────────
+
+    /// Constrained stationary point: (M_W M_W') lam_star = -d_W.
+    fn compute_csp(&mut self) {
+        let na = self.n_active;
+        let mut disp = arsum(self.reuse_ind);
+        for i in self.reuse_ind..na {
+            let s = -self.bound(self.ws[i]) - dot(&self.l[disp..disp + i], &self.xldl[..i]);
+            self.xldl[i] = s;
+            disp += i + 1;
+        }
+        for i in self.reuse_ind..na {
+            self.zldl[i] = self.xldl[i] / self.d[i];
+        }
+        self.lam_star[..na].copy_from_slice(&self.zldl[..na]);
+        solve_lt(&self.l, &mut self.lam_star, na);
+        self.reuse_ind = na;
+    }
+
+    /// u = -M_W' lam_star, fval = ||u||^2.
+    fn compute_primal_and_fval(&mut self) {
+        let n = self.n;
+        self.u.fill(0.0);
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..self.n_active],
+            &self.lam_star,
+            &mut self.u,
+        );
+        self.fval = dot(&self.u, &self.u);
+    }
+
+    /// mu = M u for all constraints.
+    fn compute_mu(&mut self) {
+        self.stats.scans += 1;
+        mat_vec_ext(&self.mm, self.n, &self.mext, &self.u, &mut self.mu);
+    }
+
+    // ─── Cached columns of M M' ──────────────────────────────────────────
+
+    #[inline]
+    fn gram_on(&self) -> bool {
+        self.settings.gram_cache && (self.gram_full || self.solves_since_matrices >= 1)
+    }
+
+    /// Compute all of `M Mᵀ` now (`m²` numbers, `m²·n` operations), for
+    /// matrices that will stay: no solve then pays for a column, from the
+    /// first one on. Dropped by [`Daqp::update_matrices`].
+    pub fn precompute_gram(&mut self) {
+        let (n, m) = (self.n, self.m);
+        if !self.ready || self.gram_full {
+            return;
+        }
+        self.gram.clear();
+        self.gram.resize(m * m, 0.0);
+        self.gram_owner.clear();
+        self.gram_owner.extend(0..m);
+        // Lower triangle by rows (row i against rows 0..=i, each up to the
+        // shorter extent), then mirrored.
+        for i in 0..m {
+            self.gram_slot[i] = i;
+            let ei = self.mext[i];
+            let ri = &self.mm[i * n..i * n + ei];
+            for j in 0..=i {
+                let e = ei.min(self.mext[j]);
+                self.gram[i * m + j] = dot(&ri[..e], &self.mm[j * n..j * n + e]);
+            }
+        }
+        for i in 0..m {
+            for j in 0..i {
+                self.gram[j * m + i] = self.gram[i * m + j];
+            }
+        }
+        self.gram_full = true;
+    }
+
+    /// Whether all of `M Mᵀ` is held (see [`Daqp::precompute_gram`]).
+    pub fn gram_is_full(&self) -> bool {
+        self.gram_full
+    }
+
+    /// Slot of column `id` of M M', computed if it is not cached. A column
+    /// of a constraint outside the working set may be evicted for it.
+    fn gram_col(&mut self, id: usize) -> usize {
+        let slot = self.gram_slot[id];
+        if slot != NONE {
+            return slot;
+        }
+        let (n, m) = (self.n, self.m);
+        let cap = m.min(2 * (n + 2));
+        debug_assert!(!self.gram_full);
+        if self.gram.len() < cap * m {
+            self.gram.resize(cap * m, 0.0);
+        }
+        let slot = if self.gram_owner.len() < cap {
+            self.gram_owner.push(id);
+            self.gram_owner.len() - 1
+        } else {
+            loop {
+                self.gram_hand = (self.gram_hand + 1) % cap;
+                let owner = self.gram_owner[self.gram_hand];
+                if self.sense[owner] & ACTIVE == 0 {
+                    self.gram_slot[owner] = NONE;
+                    self.gram_owner[self.gram_hand] = id;
+                    break self.gram_hand;
+                }
+            }
+        };
+        self.gram_slot[id] = slot;
+        self.stats.gram_misses += 1;
+        mat_vec_ext(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.mm[id * n..id * n + self.mext[id]],
+            &mut self.gram[slot * m..(slot + 1) * m],
+        );
+        slot
+    }
+
+    fn noise(&self) -> f64 {
+        if !self.noise_floor {
+            return 0.0;
+        }
+        let s: f64 = self.lam_star[..self.n_active].iter().map(|l| l.abs()).sum();
+        -ADD_NOISE_GAIN * f64::EPSILON * s
+    }
+
+    /// Add the most violated constraint. Returns whether one was added.
+    fn add_infeasible(&mut self) -> bool {
+        let ep = -self.settings.primal_tol;
+        let noise = self.noise();
+        self.compute_mu();
+        let mut min_val = 0.0;
+        let mut add_ind = NONE;
+        let mut is_upper = false;
+        for j in 0..self.m {
+            if self.sense[j] & (ACTIVE | IMMUTABLE) != 0 {
+                continue;
+            }
+            let mu = self.mu[j];
+            let bound = (ep * self.scaling[j]).min(noise);
+            let cand = self.dupper[j] - mu;
+            if cand < min_val && cand < bound {
+                add_ind = j;
+                is_upper = true;
+                min_val = cand;
+            } else {
+                let cand = mu - self.dlower[j];
+                if cand < min_val && cand < bound {
+                    add_ind = j;
+                    is_upper = false;
+                    min_val = cand;
+                }
+            }
+        }
+        if add_ind == NONE {
+            return false;
+        }
+        if is_upper {
+            self.sense[add_ind] &= !LOWER;
+        } else {
+            self.sense[add_ind] |= LOWER;
+        }
+        std::mem::swap(&mut self.lam, &mut self.lam_star);
+        self.add_constraint(add_ind, if is_upper { -min_val } else { min_val });
+        true
+    }
+
+    /// Step lam toward lam_star (along lam_star if singular) until a
+    /// multiplier reaches zero. Returns false if the full step is taken
+    /// (singular: infeasible), true if a constraint was removed.
+    fn remove_blocking(&mut self) -> bool {
+        let singular = self.sing_ind != NONE;
+        let tol = if singular {
+            self.settings.zero_tol
+        } else {
+            self.settings.dual_tol
+        };
+        let na = self.n_active;
+        let mut alpha = INF;
+        let mut rm_ind = NONE;
+        for i in 0..na {
+            let s = self.sense[self.ws[i]];
+            if s & IMMUTABLE != 0 {
+                continue;
+            }
+            let lower = s & LOWER != 0;
+            let ystar = if lower {
+                -self.lam_star[i]
+            } else {
+                self.lam_star[i]
+            };
+            if ystar >= -tol {
+                continue;
+            }
+            let y = if lower { -self.lam[i] } else { self.lam[i] };
+            let p = if singular { ystar } else { ystar - y };
+            let cand = -y / p;
+            if cand < alpha {
+                alpha = cand;
+                rm_ind = i;
+            }
+        }
+        if rm_ind == NONE {
+            return false;
+        }
+        if singular {
+            for i in 0..na {
+                self.lam[i] += alpha * self.lam_star[i];
+            }
+        } else {
+            for i in 0..na {
+                self.lam[i] += alpha * (self.lam_star[i] - self.lam[i]);
+            }
+        }
+        self.sing_ind = NONE;
+        self.remove_constraint(rm_ind);
+        true
+    }
+
+    fn compute_singular_direction(&mut self) {
+        let s = self.sing_ind;
+        let off = arsum(s);
+        for i in 0..s {
+            self.lam_star[i] = -self.l[off + i];
+        }
+        solve_lt(&self.l, &mut self.lam_star, s);
+        self.lam_star[s] = 1.0;
+        if self.sense[self.ws[s]] & LOWER != 0 {
+            for x in self.lam_star[..=s].iter_mut() {
+                *x = -*x;
+            }
+        }
+    }
+
+    /// Whether the last (singular) constraint is implied by the others.
+    fn implied_last(&mut self) -> bool {
+        self.compute_singular_direction();
+        let s = self.sing_ind;
+        let (mut residual, mut scale) = (0.0, 1.0);
+        for i in 0..=s {
+            let id = self.ws[i];
+            let term = self.lam_star[i] * self.bound(id);
+            residual += term;
+            scale += term.abs();
+            let sn = self.sense[id];
+            if i < s && sn & IMMUTABLE == 0 {
+                let y = if sn & LOWER != 0 {
+                    -self.lam_star[i]
+                } else {
+                    self.lam_star[i]
+                };
+                if y < -self.settings.zero_tol {
+                    return false; // Can leave
+                }
+            }
+        }
+        residual.abs() <= self.settings.primal_tol * scale
+    }
+
+    /// Whether the singular direction certifies inconsistent equalities.
+    fn certified_dependency(&mut self) -> bool {
+        let (na, n) = (self.n_active, self.n);
+        for i in 0..na {
+            if self.sense[self.ws[i]] & IMMUTABLE == 0 && self.lam_star[i] != 0.0 {
+                return false;
+            }
+        }
+        self.reuse_ind = 0;
+        self.zldl[..n].fill(0.0);
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..na],
+            &self.lam_star,
+            &mut self.zldl,
+        );
+        let rmax = self.zldl[..n].iter().fold(0.0f64, |a, r| a.max(r.abs()));
+        let p1: f64 = self.lam_star[..na].iter().map(|l| l.abs()).sum();
+        rmax <= self.settings.zero_tol * p1
+    }
+
+    /// Whether -d_W' lam exceeds fval by more than rounding allows.
+    fn inconsistent_dual(&self) -> bool {
+        let (mut dl, mut tol) = (0.0, 0.0);
+        for i in 0..self.n_active {
+            let id = self.ws[i];
+            let l = self.lam_star[i];
+            dl += l * self.bound(id);
+            tol += l.abs() * self.scaling[id];
+        }
+        -dl > 2.0 * self.fval + self.settings.primal_tol * tol
+    }
+
+    /// Activate the constraints that are marked active (equalities first).
+    fn activate_constraints(&mut self) -> Result<(), Exit> {
+        let m = self.m;
+        let mut first_mutable = m;
+        let mut flag = Ok(());
+        for i in 0..m {
+            let s = self.sense[i];
+            if s & ACTIVE == 0 || s & ZERO_ROW != 0 {
+                continue;
+            }
+            if s & IMMUTABLE == 0 {
+                if i < first_mutable {
+                    first_mutable = i;
+                }
+                continue;
+            }
+            self.add_constraint(i, if s & LOWER != 0 { -1.0 } else { 1.0 });
+            if self.sing_ind != NONE {
+                let implied = self.implied_last();
+                let infeasible = !implied && self.certified_dependency();
+                self.drop_singular_last();
+                if infeasible {
+                    flag = Err(Exit::Infeasible);
+                } else if !implied && flag.is_ok() {
+                    flag = Err(Exit::OverdeterminedInitial);
+                }
+            }
+        }
+        for i in first_mutable..m {
+            let s = self.sense[i];
+            if s & ACTIVE == 0 || s & IMMUTABLE != 0 {
+                continue;
+            }
+            self.add_constraint(i, if s & LOWER != 0 { -1.0 } else { 1.0 });
+            if self.sing_ind != NONE {
+                self.drop_singular_last();
+                for j in i + 1..m {
+                    if self.sense[j] & IMMUTABLE == 0 {
+                        self.sense[j] &= !ACTIVE;
+                    }
+                }
+                return flag;
+            }
+        }
+        flag
+    }
+
+    /// One step of iterative refinement of lam_star and u on the working set.
+    fn refine_active(&mut self) {
+        let (na, n) = (self.n_active, self.n);
+        self.reuse_ind = 0;
+        for i in 0..na {
+            let id = self.ws[i];
+            self.xldl[i] = dot(self.row(id), &self.u) - self.bound(id);
+        }
+        self.solve_working_set();
+        for i in 0..na {
+            self.lam_star[i] += self.xldl[i];
+        }
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..na],
+            &self.xldl,
+            &mut self.u,
+        );
+        self.fval = dot(&self.u, &self.u);
+    }
+
+    /// Refine x with the residuals of the active constraints in the
+    /// original problem (only when rounding might exceed primal_tol).
+    fn refine_primal(&mut self) {
+        let (na, n) = (self.n_active, self.n);
+        if na == 0 || self.sing_ind != NONE {
+            return;
+        }
+        if !self.ill_conditioned {
+            let mut scale2 = self.fval;
+            for v in &self.v {
+                scale2 = scale2.max(v * v);
+            }
+            let min_d = self.d[..na].iter().copied().fold(1.0, f64::min);
+            let err = REFINE_GAIN * f64::EPSILON;
+            let pt = self.settings.primal_tol;
+            if err * err * scale2 <= pt * pt * min_d * min_d {
+                return;
+            }
+        }
+        self.reuse_ind = 0;
+        let mut dfval = 0.0;
+        for i in 0..na {
+            let id = self.ws[i];
+            let b = if self.sense[id] & LOWER != 0 {
+                self.bl[id]
+            } else {
+                self.bu[id]
+            };
+            let val = dot(&self.a[id * n..(id + 1) * n], &self.x) - b;
+            dfval += self.lam_star[i] * val;
+            self.xldl[i] = val * self.scaling[id];
+        }
+        self.solve_working_set();
+        self.zldl[..n].fill(0.0);
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..na],
+            &self.xldl,
+            &mut self.zldl,
+        );
+        dfval += 0.5 * dot(&self.zldl[..n], &self.zldl[..n]);
+        Self::apply_rinv(&self.rinv, n, &mut self.zldl);
+        for i in 0..n {
+            self.x[i] += self.zldl[i];
+        }
+        for i in 0..na {
+            self.lam_star[i] += self.xldl[i] * self.scaling[self.ws[i]];
+        }
+        self.fval += 2.0 * dfval;
+    }
+
+    fn violates_hard(&self) -> bool {
+        let n = self.n;
+        let tol = self.settings.primal_tol;
+        for i in 0..self.m {
+            let s = self.sense[i];
+            if s & IMMUTABLE != 0 && s & ACTIVE == 0 {
+                continue;
+            }
+            let val = dot(&self.a[i * n..(i + 1) * n], &self.x);
+            if val > self.bu[i] + tol || val < self.bl[i] - tol {
+                return true;
+            }
+        }
+        false
+    }
+
+    // ─── Block exchanges ─────────────────────────────────────────────────
+
+    /// Block exchanges (primal-dual active set / block principal pivoting on
+    /// the dual): per iteration, every working-set constraint whose
+    /// multiplier has the wrong sign leaves and every violated constraint
+    /// enters (most violated first; one that would make the working set
+    /// singular is left out). The total violation (primal + dual) has to
+    /// decrease; after `block_patience` iterations without a new best the
+    /// phase stops and the plain iterations continue from the working set
+    /// reached. Returns true if the optimum was reached and verified here.
+    fn block_phase(&mut self) -> bool {
+        if self.sing_ind != NONE {
+            return false;
+        }
+        let (n, m) = (self.n, self.m);
+        let ep = -self.settings.primal_tol;
+        let dtol = self.settings.dual_tol;
+        let mut best = f64::INFINITY;
+        let mut stall = 0;
+        let mut optimal = false;
+        let gram = self.gram_on();
+        let mut rm = std::mem::take(&mut self.block_rm);
+        let mut cand = std::mem::take(&mut self.block_cand);
+        for _ in 0..self.settings.block_limit {
+            self.compute_csp();
+            let na = self.n_active;
+            if gram {
+                // mu = M u = -(M M')_W lam_star from the cached columns
+                self.stats.gram_scans += 1;
+                self.mu.fill(0.0);
+                let mut i = 0;
+                // Four columns per pass over mu
+                while i + 4 <= na {
+                    let c: [usize; 4] = std::array::from_fn(|q| self.gram_col(self.ws[i + q]) * m);
+                    let l = &self.lam_star[i..i + 4];
+                    let g = &self.gram;
+                    let (g0, g1) = (&g[c[0]..c[0] + m], &g[c[1]..c[1] + m]);
+                    let (g2, g3) = (&g[c[2]..c[2] + m], &g[c[3]..c[3] + m]);
+                    for (j, mu) in self.mu.iter_mut().enumerate() {
+                        *mu -= (l[0] * g0[j] + l[1] * g1[j]) + (l[2] * g2[j] + l[3] * g3[j]);
+                    }
+                    i += 4;
+                }
+                while i < na {
+                    let slot = self.gram_col(self.ws[i]);
+                    axmy(
+                        &mut self.mu,
+                        self.lam_star[i],
+                        &self.gram[slot * m..(slot + 1) * m],
+                    );
+                    i += 1;
+                }
+            } else {
+                self.compute_primal_and_fval();
+                self.compute_mu();
+            }
+            let mut merit = 0.0;
+            rm.clear();
+            for i in 0..na {
+                let s = self.sense[self.ws[i]];
+                if s & IMMUTABLE != 0 {
+                    continue;
+                }
+                let y = if s & LOWER != 0 {
+                    -self.lam_star[i]
+                } else {
+                    self.lam_star[i]
+                };
+                if y < -dtol {
+                    merit -= y;
+                    rm.push(self.ws[i]);
+                }
+            }
+            cand.clear();
+            for j in 0..m {
+                if self.sense[j] & (ACTIVE | IMMUTABLE) != 0 {
+                    continue;
+                }
+                let mu = self.mu[j];
+                let bound = ep * self.scaling[j];
+                let cu = self.dupper[j] - mu;
+                if cu < bound {
+                    merit -= cu;
+                    cand.push((cu, j, true));
+                } else {
+                    let cl = mu - self.dlower[j];
+                    if cl < bound {
+                        merit -= cl;
+                        cand.push((cl, j, false));
+                    }
+                }
+            }
+            if rm.is_empty() && cand.is_empty() {
+                optimal = true;
+                break;
+            }
+            if merit < best {
+                best = merit;
+                stall = 0;
+            } else {
+                stall += 1;
+                if stall >= self.settings.block_patience {
+                    break;
+                }
+            }
+            self.stats.block_iterations += 1;
+            cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            // Only the constraints violated by at least block_add_frac of
+            // the largest violation enter (all of them with 0)
+            if let Some(&(worst, _, _)) = cand.first() {
+                let frac = self.settings.block_add_frac;
+                cand.retain(|c| c.0 <= frac * worst);
+            }
+            // Apply the changes one by one (updates of the factors) or by
+            // refactorising from the first removed constraint on, whichever
+            // costs less.
+            let na = self.n_active;
+            let first = rm
+                .iter()
+                .filter_map(|id| self.ws[..na].iter().position(|w| w == id))
+                .min()
+                .unwrap_or(na);
+            let seq_cost: f64 = rm
+                .iter()
+                .filter_map(|id| self.ws[..na].iter().position(|w| w == id))
+                .map(|pos| ((na - pos) * na) as f64)
+                .sum::<f64>()
+                + cand.len() as f64 * (na * na) as f64 * 0.5;
+            let t = (na - first + cand.len()) as f64;
+            let pf = first as f64;
+            let tail_cost = t * pf * pf * 0.5 + t * t * pf * 0.5 + t * t * t / 6.0;
+            let has_eq = self.ws[first..na]
+                .iter()
+                .any(|&id| self.sense[id] & IMMUTABLE != 0);
+            if self.gram_full && !has_eq && tail_cost < seq_cost {
+                let mut tail = std::mem::take(&mut self.rb_tail);
+                tail.clear();
+                for &id in &self.ws[first..na] {
+                    if !rm.contains(&id) {
+                        tail.push((id, self.sense[id] & LOWER != 0));
+                    }
+                }
+                for &(_, j, upper) in &cand {
+                    tail.push((j, !upper));
+                }
+                let before = self.n_active;
+                self.refactor_tail(first, &tail);
+                self.stats.block_changes +=
+                    rm.len() + (self.n_active + rm.len()).saturating_sub(before);
+                self.rb_tail = tail;
+                continue;
+            }
+            let mut broken = false;
+            for &id in &rm {
+                let Some(pos) = self.ws[..self.n_active].iter().position(|&w| w == id) else {
+                    continue;
+                };
+                self.remove_constraint(pos);
+                self.stats.block_changes += 1;
+                if self.sing_ind != NONE {
+                    broken = true;
+                    break;
+                }
+            }
+            if broken {
+                break;
+            }
+            for &(_, j, upper) in &cand {
+                if self.n_active >= n {
+                    break;
+                }
+                if upper {
+                    self.sense[j] &= !LOWER;
+                } else {
+                    self.sense[j] |= LOWER;
+                }
+                self.add_constraint(j, 0.0);
+                if self.sing_ind != NONE {
+                    self.drop_singular_last();
+                } else {
+                    self.stats.block_changes += 1;
+                }
+            }
+        }
+        self.block_rm = rm;
+        self.block_cand = cand;
+        let na = self.n_active;
+        if optimal {
+            if gram {
+                self.compute_primal_and_fval();
+            }
+            let min_d = self.d[..na].iter().copied().fold(f64::INFINITY, f64::min);
+            if min_d >= REFINE_PIVOT && !self.inconsistent_dual() {
+                self.lam[..na].copy_from_slice(&self.lam_star[..na]);
+                return true;
+            }
+        }
+        // Hand over to the plain iterations with a dual feasible iterate
+        self.stats.block_fallback = true;
+        for i in 0..na {
+            self.lam[i] = if self.sense[self.ws[i]] & LOWER != 0 {
+                -1.0
+            } else {
+                1.0
+            };
+        }
+        false
+    }
+}

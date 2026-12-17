@@ -1,0 +1,56 @@
+# misa-qp
+
+Dense QP solvers for robot control (whole-body control, MPC) in plain Rust,
+with **no dependencies**: matrices are `f64` slices, so any linear-algebra
+crate (or none) can sit on top.
+
+Split out of [misa-wbc](https://github.com/takarakasai/misa-wbc), which uses
+it for its `QpSolver::DaqpRs` / `QpSolver::DaqpRsBlock` backends, so that
+other crates (e.g. an MPC) can use the same solver.
+
+## Modules
+
+| Module | What | Problem |
+|---|---|---|
+| `daqp` | `Daqp`: Rust port of the dense core of [DAQP](https://github.com/darnstrom/daqp) v0.12.1 (dual active set, recursive LDLᵀ updates), plus block exchanges, cached `M Mᵀ` columns, reuse of unchanged rows on matrix updates, proximal iterations for a singular `H`, `set_working_set` | `min ½xᵀHx + fᵀx  s.t.  bl ≤ Ax ≤ bu` (row-major) |
+| `dense` | `DenseQp`: hot-starting workspace for a sequence of QPs. Bitwise change detection of the matrices, `set_matrices_fixed` (skip the comparison, precompute all of `M Mᵀ`), `set_stage_shift` (MPC warm start: move the working set one stage forward) | `min ½xᵀHx + cᵀx  s.t.  Ae x = be, Ai x ≤ bi` (column-major, nalgebra's layout) |
+| `ocp` | `DaqpOcp`: the same solver on an optimal control problem (uncondensed MPC), turned into DAQP's least-distance problem by a Riccati recursion; `M` kept while the matrices stay, auto stage shift | stages `x_{k+1} = A x_k + B u_k + b`, quadratic cost, `lower ≤ C x + D u ≤ upper` |
+
+## Example
+
+```rust
+use misa_qp::{DenseProblem, DenseQp, Exit};
+
+// min ½(x0² + x1²) − x0 − x1  s.t.  x0 + x1 ≤ 1   (column-major)
+let mut qp = DenseQp::default();
+let exit = qp.solve(&DenseProblem {
+    n: 2,
+    h: &[1.0, 0.0, 0.0, 1.0],
+    c: &[-1.0, -1.0],
+    ae: &[],
+    be: &[],
+    ai: &[1.0, 1.0],
+    bi: &[1.0],
+});
+assert_eq!(exit, Exit::Optimal);
+assert!((qp.x()[0] - 0.5).abs() < 1e-9);
+// Call `solve` again with the next problem of the control loop: it is
+// hot-started from this one.
+```
+
+Settings (`misa_qp::Settings`) are DAQP's defaults; `block_patience > 0`
+turns on block exchanges (2 is what misa-wbc uses for `DaqpRsBlock`).
+
+## Performance
+
+Benchmarks (robot-shaped WBC / condensed and uncondensed MPC sequences,
+against qpOASES, DAQP (C), ProxQP, OSQP, HPIPM, PIQP, ...) live in
+misa-wbc's `examples/solver_bench.rs`. In short (warm medians): Go2-scale
+WBC with fixed matrices ~3 µs vs ~16 µs for C DAQP; condensed LIP-ZMP MPC
+N=64 ~110 µs vs ~760 µs; uncondensed MPC (`ocp`) 2–3× faster than DAQP's C
+multistage solver.
+
+## License
+
+Apache-2.0 (see `LICENSE`). The `daqp` module is a port of DAQP, MIT license,
+Copyright (c) 2022 Daniel Arnström (see `LICENSE-DAQP`).

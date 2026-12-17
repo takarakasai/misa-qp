@@ -1,0 +1,12 @@
+[package]
+name = "misa-qp"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 AND MIT"
+authors = ["Takara Kasai <takara.kasai@gmail.com>"]
+description = "Dependency-free dense QP solvers for robot control: a Rust port of the DAQP dual active-set solver (block exchanges, cached M Mᵀ, proximal iterations for singular H), a dense workspace with change detection and stage-shifted MPC warm starts, and a Riccati-based solver for uncondensed MPC."
+repository = "https://github.com/takarakasai/misa-qp"
+keywords = ["qp", "optimization", "mpc", "robotics", "active-set"]
+categories = ["science::robotics", "mathematics"]
+
+[dependencies]
