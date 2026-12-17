@@ -16,6 +16,11 @@
 //! The `daqp` module is a port of DAQP (MIT license, Copyright (c) 2022
 //! Daniel Arnström; see `LICENSE-DAQP`).
 
+// The chunked loops of the bit tests and kernels are tuned for codegen;
+// newer clippy suggests `as_chunks`, which is not available on every
+// supported toolchain.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 pub mod daqp;
 pub mod dense;
 pub mod ocp;
