@@ -25,8 +25,9 @@
 //! Ported: the LDP transformation, the main loop (`daqp_ldp`), the recursive
 //! LDLᵀ updates with pivoting and pivot refinement, the singular-direction
 //! step, the cycle guard, iterative refinement, and hot start (working set
-//! and factors kept between solves). Not ported: simple bounds as a separate
-//! class, soft constraints, branch and bound, hierarchical QPs, AVIs,
+//! and factors kept between solves), soft constraints with a quadratic
+//! penalty ([`Daqp::set_soft`]). Not ported: simple bounds as a separate
+//! class, soft constraints with a linear (L1) weight, branch and bound, hierarchical QPs, AVIs,
 //! equality elimination, multistage
 //! (for OCPs see [`crate::ocp`], which builds the least-distance
 //! problem by a Riccati recursion and solves it with this solver).
@@ -394,6 +395,10 @@ pub struct Daqp {
     xold: Vec<f64>,
     pd: Vec<f64>,
     phd: Vec<f64>,
+    /// Soft constraints: reciprocal quadratic weight of each row in the
+    /// scale of the original problem (0: hard), and how many are soft.
+    soft: Vec<f64>,
+    n_soft: usize,
 }
 
 impl Daqp {
@@ -673,7 +678,9 @@ impl Daqp {
         self.ready = false;
         self.n = n;
         self.m = m;
-        let cap = n + 2;
+        self.soft.clear();
+        self.soft.resize(m, 0.0);
+        self.n_soft = 0;
         self.a.resize(m * n, 0.0);
         self.bu.resize(m, 0.0);
         self.bl.resize(m, 0.0);
@@ -692,16 +699,8 @@ impl Daqp {
         self.sense.resize(m, 0);
         self.x.resize(n, 0.0);
         self.u.resize(n, 0.0);
-        self.lam.resize(cap, 0.0);
-        self.lam_star.resize(cap, 0.0);
         self.mu.resize(m, 0.0);
-        self.l.resize(arsum(cap) + 2 * cap, 0.0);
-        self.d.resize(cap, 0.0);
-        self.xldl.resize(cap.max(n), 0.0);
-        self.zldl.resize(cap.max(n), 0.0);
-        self.scratch.resize(cap.max(n), 0.0);
-        self.scratch2.resize(cap.max(n), 0.0);
-        self.ws.resize(cap, 0);
+        self.resize_working_set(n + 2);
         self.ws_mark.clear();
         self.ws_mark.resize(m, 0);
         self.gram_slot.clear();
@@ -712,6 +711,72 @@ impl Daqp {
         self.update_vectors(f, bu, bl)?;
         self.ready = true;
         Ok(())
+    }
+
+    fn resize_working_set(&mut self, cap: usize) {
+        let n = self.n;
+        self.lam.resize(cap, 0.0);
+        self.lam_star.resize(cap, 0.0);
+        self.l.resize(arsum(cap) + 2 * cap, 0.0);
+        self.d.resize(cap, 0.0);
+        self.xldl.resize(cap.max(n), 0.0);
+        self.zldl.resize(cap.max(n), 0.0);
+        self.scratch.resize(cap.max(n), 0.0);
+        self.scratch2.resize(cap.max(n), 0.0);
+        self.ws.resize(cap, 0);
+    }
+
+    /// Make constraints soft (DAQP's soft constraints with a purely
+    /// quadratic penalty): row `i` with `rho[i] > 0` may be violated by a
+    /// slack `s ≥ 0` at the cost `s² / (2 rho[i])`, i.e. the problem becomes
+    ///
+    /// ```text
+    /// min ½xᵀHx + fᵀx + Σ s_i²/(2ρ_i)   s.t.  bl - s ≤ A x ≤ bu + s,
+    /// ```
+    ///
+    /// which is the QP with one explicit slack per soft row (`H` block
+    /// `1/ρ_i`, `s ≥ 0`) with the slacks eliminated: in the dual, a soft row
+    /// only adds `ρ_i` (normalised) to its diagonal of `M Mᵀ`. `rho` is in
+    /// the scale of the original problem, one entry per constraint (0:
+    /// hard). Call after [`setup`] and before the first solve; the weights
+    /// stay until the next `setup` (the working set is restarted).
+    ///
+    /// [`setup`]: Daqp::setup
+    pub fn set_soft(&mut self, rho: &[f64]) {
+        assert_eq!(rho.len(), self.m, "set_soft: one weight per constraint");
+        self.soft.copy_from_slice(rho);
+        self.n_soft = rho.iter().filter(|&&r| r > 0.0).count();
+        self.resize_working_set(self.n + self.n_soft + 2);
+        for i in 0..self.m {
+            if self.soft[i] > 0.0 {
+                self.sense[i] &= !IMMUTABLE;
+            }
+        }
+        self.deactivate();
+    }
+
+    /// Normalised reciprocal weight of constraint `id` (0 if hard).
+    #[inline(always)]
+    fn rho(&self, id: usize) -> f64 {
+        if self.n_soft == 0 {
+            return 0.0;
+        }
+        let s = self.scaling[id];
+        self.soft[id] * s * s
+    }
+
+    /// Largest violation of a soft constraint by the current solution, in
+    /// the scale of the original problem.
+    pub fn soft_slack(&self) -> f64 {
+        let n = self.n;
+        let mut w: f64 = 0.0;
+        for i in 0..self.m {
+            if self.soft[i] > 0.0 {
+                let v = dot(&self.a[i * n..(i + 1) * n], &self.x);
+                w = w.max(v - self.bu[i]).max(self.bl[i] - v);
+            }
+        }
+        w
     }
 
     /// New `H` and `A` (same dimensions). The constraints of the previous
@@ -1472,13 +1537,23 @@ impl Daqp {
             let m = self.m;
             let slot = self.gram_col(add_ind);
             let col = &self.gram[slot * m..(slot + 1) * m];
-            sum = col[add_ind];
+            sum = col[add_ind]
+                + if self.n_soft > 0 {
+                    self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind]
+                } else {
+                    0.0
+                };
             for i in 0..k {
                 self.l[ns + i] = col[self.ws[i]];
             }
         } else {
             let mi = &self.mm[add_ind * n..(add_ind + 1) * n];
-            sum = dot(mi, mi);
+            sum = dot(mi, mi)
+                + if self.n_soft > 0 {
+                    self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind]
+                } else {
+                    0.0
+                };
             for i in 0..k {
                 let id = self.ws[i];
                 self.l[ns + i] = dot(&self.mm[id * n..(id + 1) * n], mi);
@@ -1509,13 +1584,13 @@ impl Daqp {
         }
         self.d[k] = sum;
         // Refine the pivot if it might be dominated by rounding errors
-        if sum >= self.settings.sing_tol {
+        if sum >= self.settings.sing_tol && self.n_soft == 0 {
             let min_d = self.d[..k].iter().copied().fold(1.0, f64::min);
             if k >= n || sum * min_d < PIVOT_REFINE_GAIN * f64::EPSILON {
                 self.refine_pivot(add_ind, ns);
             }
         }
-        if self.d[k] < self.settings.sing_tol || k >= n {
+        if self.d[k] < self.settings.sing_tol || (k >= n && self.n_soft == 0) {
             self.sing_ind = k;
         }
     }
@@ -1668,7 +1743,20 @@ impl Daqp {
             &self.lam_star,
             &mut self.u,
         );
-        self.fval = dot(&self.u, &self.u);
+        self.fval = dot(&self.u, &self.u) + self.soft_penalty();
+    }
+
+    /// Σ ρ_i λ_i² over the active soft constraints (0 without any).
+    fn soft_penalty(&self) -> f64 {
+        if self.n_soft == 0 {
+            return 0.0;
+        }
+        let mut s = 0.0;
+        for i in 0..self.n_active {
+            let r = self.rho(self.ws[i]);
+            s += r * self.lam_star[i] * self.lam_star[i];
+        }
+        s
     }
 
     /// mu = M u for all constraints.
@@ -1988,7 +2076,8 @@ impl Daqp {
         self.reuse_ind = 0;
         for i in 0..na {
             let id = self.ws[i];
-            self.xldl[i] = dot(self.row(id), &self.u) - self.bound(id);
+            self.xldl[i] =
+                dot(self.row(id), &self.u) - self.bound(id) - self.rho(id) * self.lam_star[i];
         }
         self.solve_working_set();
         for i in 0..na {
@@ -2002,14 +2091,14 @@ impl Daqp {
             &self.xldl,
             &mut self.u,
         );
-        self.fval = dot(&self.u, &self.u);
+        self.fval = dot(&self.u, &self.u) + self.soft_penalty();
     }
 
     /// Refine x with the residuals of the active constraints in the
     /// original problem (only when rounding might exceed primal_tol).
     fn refine_primal(&mut self) {
         let (na, n) = (self.n_active, self.n);
-        if na == 0 || self.sing_ind != NONE {
+        if na == 0 || self.sing_ind != NONE || self.n_soft > 0 {
             return;
         }
         if !self.ill_conditioned {
@@ -2063,7 +2152,7 @@ impl Daqp {
         let tol = self.settings.primal_tol;
         for i in 0..self.m {
             let s = self.sense[i];
-            if s & IMMUTABLE != 0 && s & ACTIVE == 0 {
+            if (s & IMMUTABLE != 0 && s & ACTIVE == 0) || self.soft[i] > 0.0 {
                 continue;
             }
             let val = dot(&self.a[i * n..(i + 1) * n], &self.x);

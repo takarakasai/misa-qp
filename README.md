@@ -12,7 +12,7 @@ other crates (e.g. an MPC) can use the same solver.
 
 | Module | What | Problem |
 |---|---|---|
-| `daqp` | `Daqp`: Rust port of the dense core of [DAQP](https://github.com/darnstrom/daqp) v0.12.1 (dual active set, recursive LDLᵀ updates), plus block exchanges, cached `M Mᵀ` columns, reuse of unchanged rows on matrix updates, proximal iterations for a singular `H`, `set_working_set` | `min ½xᵀHx + fᵀx  s.t.  bl ≤ Ax ≤ bu` (row-major) |
+| `daqp` | `Daqp`: Rust port of the dense core of [DAQP](https://github.com/darnstrom/daqp) v0.12.1 (dual active set, recursive LDLᵀ updates), plus block exchanges, cached `M Mᵀ` columns, reuse of unchanged rows on matrix updates, proximal iterations for a singular `H`, soft constraints (`set_soft`: a quadratic slack penalty without slack variables), `set_working_set` | `min ½xᵀHx + fᵀx  s.t.  bl ≤ Ax ≤ bu` (row-major) |
 | `dense` | `DenseQp`: hot-starting workspace for a sequence of QPs. Bitwise change detection of the matrices, `set_matrices_fixed` (skip the comparison, precompute all of `M Mᵀ`), `set_stage_shift` (MPC warm start: move the working set one stage forward) | `min ½xᵀHx + cᵀx  s.t.  Ae x = be, Ai x ≤ bi` (column-major, nalgebra's layout) |
 | `ocp` | `DaqpOcp`: the same solver on an optimal control problem (uncondensed MPC), turned into DAQP's least-distance problem by a Riccati recursion; `M` kept while the matrices stay, auto stage shift | stages `x_{k+1} = A x_k + B u_k + b`, quadratic cost, `lower ≤ C x + D u ≤ upper` |
 
@@ -37,6 +37,12 @@ assert!((qp.x()[0] - 0.5).abs() < 1e-9);
 // Call `solve` again with the next problem of the control loop: it is
 // hot-started from this one.
 ```
+
+A QP with explicit slacks `bl - s ≤ a x ≤ bu + s`, `s ≥ 0`, cost `½W‖s‖²` is
+the same problem as soft constraints with `ρ = 1/W` (`Daqp::set_soft`), which
+keeps `n` and `m` small and needs no proximal iterations for the slacks: on a
+7-DoF arm (misa-wbc `examples/slack_qp_bench.rs`) ~1.3 µs instead of 4–66 µs
+with explicit slacks (the larger `W`, the slower the proximal method).
 
 Settings (`misa_qp::Settings`) are DAQP's defaults; `block_patience > 0`
 turns on block exchanges (2 is what misa-wbc uses for `DaqpRsBlock`).
