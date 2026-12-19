@@ -1,8 +1,8 @@
 //! Elastic dual active-set QP solver: a Rust port of the `das` backend of
-//! ElastiQP (Morton et al., "ElastiQP: an always-feasible QP solver for
-//! constrained robot control", arXiv:2609.19080;
+//! ElastiQP (Morton et al., arXiv:2609.19080;
 //! <https://github.com/StanfordASL/elastiqp>, Apache-2.0, Copyright 2026
-//! Daniel Morton; ported from v0.2.1 and modified), itself built on DAQP's dual active-set method.
+//! Daniel Morton; ported from v0.2.1 and modified), itself built on DAQP's
+//! dual active-set method.
 //!
 //! Problem:
 //!
