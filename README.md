@@ -43,6 +43,10 @@ the same problem as soft constraints with `ρ = 1/W` (`Daqp::set_soft`), which
 keeps `n` and `m` small and needs no proximal iterations for the slacks: on a
 7-DoF arm (misa-wbc `examples/slack_qp_bench.rs`) ~1.3 µs instead of 4–66 µs
 with explicit slacks (the larger `W`, the slower the proximal method).
+Exact (L1) penalties `w·s` are soft constraints with a linear weight
+(`Daqp::set_soft_weights(&rho, &w)`): on a 7-DoF arm QP with two L1 slacks
+per row (weight 1e7) 1.35 µs instead of 5.1 µs with the slacks as variables,
+same solution.
 
 Settings (`misa_qp::Settings`) are DAQP's defaults; `block_patience > 0`
 turns on block exchanges (2 is what misa-wbc uses for `DaqpRsBlock`).

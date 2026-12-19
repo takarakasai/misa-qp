@@ -25,9 +25,9 @@
 //! Ported: the LDP transformation, the main loop (`daqp_ldp`), the recursive
 //! LDLᵀ updates with pivoting and pivot refinement, the singular-direction
 //! step, the cycle guard, iterative refinement, and hot start (working set
-//! and factors kept between solves), soft constraints with a quadratic
-//! penalty ([`Daqp::set_soft`]). Not ported: simple bounds as a separate
-//! class, soft constraints with a linear (L1) weight, branch and bound, hierarchical QPs, AVIs,
+//! and factors kept between solves), soft constraints with linear (L1) and
+//! quadratic weights ([`Daqp::set_soft_weights`], [`Daqp::set_soft`]). Not
+//! ported: simple bounds as a separate class, branch and bound, hierarchical QPs, AVIs,
 //! equality elimination, multistage
 //! (for OCPs see [`crate::ocp`], which builds the least-distance
 //! problem by a Riccati recursion and solves it with this solver).
@@ -49,6 +49,13 @@ const ZERO_ROW: u8 = 8;
 const AUTO_EQ: u8 = 16;
 /// Dependent on the working set: not a blocking constraint (proximal step).
 const SET_ASIDE: u8 = 32;
+/// Soft constraint with a linear weight whose slack is zero (|λ| ≤ w).
+const SLACK_FIXED: u8 = 64;
+/// The slack state switched without a primal step (ping-pong guard).
+const SLACK_SWITCHED: u8 = 128;
+/// Free soft slacks only carry rounding along a singular direction below
+/// this fraction of it (DAQP_SOFT_CURV_TOL).
+const SOFT_CURV_TOL: f64 = 1.5e-8;
 
 const NONE: usize = usize::MAX;
 const INF: f64 = 1e30;
@@ -398,7 +405,10 @@ pub struct Daqp {
     /// Soft constraints: reciprocal quadratic weight of each row in the
     /// scale of the original problem (0: hard), and how many are soft.
     soft: Vec<f64>,
+    /// Linear (L1) weight of each soft row, original scale (0: none).
+    soft_w: Vec<f64>,
     n_soft: usize,
+    n_soft_l1: usize,
 }
 
 impl Daqp {
@@ -680,7 +690,10 @@ impl Daqp {
         self.m = m;
         self.soft.clear();
         self.soft.resize(m, 0.0);
+        self.soft_w.clear();
+        self.soft_w.resize(m, 0.0);
         self.n_soft = 0;
+        self.n_soft_l1 = 0;
         self.a.resize(m * n, 0.0);
         self.bu.resize(m, 0.0);
         self.bl.resize(m, 0.0);
@@ -743,16 +756,108 @@ impl Daqp {
     ///
     /// [`setup`]: Daqp::setup
     pub fn set_soft(&mut self, rho: &[f64]) {
-        assert_eq!(rho.len(), self.m, "set_soft: one weight per constraint");
+        let w = vec![0.0; rho.len()];
+        self.set_soft_weights(rho, &w);
+    }
+
+    /// Soft constraints with a linear (L1) and a quadratic weight (DAQP's
+    /// soft constraints, `daqp_set_soft_weights` with the same weights on
+    /// both sides): row `i` with `rho[i] > 0` may be violated by a slack
+    /// `s ≥ 0` at the cost `w[i]·s + s²/(2 rho[i])`:
+    ///
+    /// ```text
+    /// min ½xᵀHx + fᵀx + Σ (w_i s_i + s_i²/(2ρ_i))   s.t.  bl - s ≤ A x ≤ bu + s.
+    /// ```
+    ///
+    /// The slack stays zero while the multiplier is at most `w[i]`, so a
+    /// large `w` makes the penalty exact (the constraint holds whenever it
+    /// can); a large `rho` makes the penalty almost purely linear. This is
+    /// the QP with explicit slacks (`H` block `1/ρ`, linear cost `w`, one
+    /// slack per side, `s ≥ 0`) with the slacks eliminated. Both weights
+    /// are in the scale of the original problem; `w[i] > 0` needs
+    /// `rho[i] > 0`. Call after [`setup`] and before the first solve; the
+    /// weights stay until the next `setup` (the working set is restarted).
+    /// Block exchanges are not used while soft constraints are set.
+    ///
+    /// [`setup`]: Daqp::setup
+    pub fn set_soft_weights(&mut self, rho: &[f64], w: &[f64]) {
+        assert_eq!(
+            rho.len(),
+            self.m,
+            "set_soft_weights: one rho per constraint"
+        );
+        assert_eq!(w.len(), self.m, "set_soft_weights: one w per constraint");
+        for i in 0..self.m {
+            assert!(
+                rho[i] >= 0.0 && w[i] >= 0.0 && (w[i] == 0.0 || rho[i] > 0.0),
+                "set_soft_weights: row {i} needs rho > 0 for w > 0 (and both >= 0)"
+            );
+        }
         self.soft.copy_from_slice(rho);
+        self.soft_w.copy_from_slice(w);
         self.n_soft = rho.iter().filter(|&&r| r > 0.0).count();
+        self.n_soft_l1 = (0..self.m).filter(|&i| rho[i] > 0.0 && w[i] > 0.0).count();
         self.resize_working_set(self.n + self.n_soft + 2);
         for i in 0..self.m {
+            self.sense[i] &= !(SLACK_FIXED | SLACK_SWITCHED);
             if self.soft[i] > 0.0 {
                 self.sense[i] &= !IMMUTABLE;
             }
         }
         self.deactivate();
+    }
+
+    #[inline(always)]
+    fn is_soft(&self, id: usize) -> bool {
+        self.n_soft > 0 && self.soft[id] > 0.0
+    }
+
+    /// Soft row whose slack may be nonzero (adds ρ to its pivot).
+    #[inline(always)]
+    fn is_free_soft(&self, id: usize) -> bool {
+        self.is_soft(id) && self.sense[id] & SLACK_FIXED == 0
+    }
+
+    /// Normalised linear weight of constraint `id` (0 if none).
+    #[inline(always)]
+    fn soft_w_n(&self, id: usize) -> f64 {
+        if self.n_soft_l1 == 0 {
+            return 0.0;
+        }
+        self.soft_w[id] / self.scaling[id]
+    }
+
+    /// Signed violation of a free soft constraint for multiplier `lam`
+    /// (normalised); at `lam = 0` its negative shifts the dual linear term.
+    fn soft_residual(&self, id: usize, lam: f64) -> f64 {
+        let w = self.soft_w_n(id);
+        if w == 0.0 {
+            return if lam == 0.0 { 0.0 } else { self.rho(id) * lam };
+        }
+        self.rho(id) * (lam + if self.sense[id] & LOWER != 0 { w } else { -w })
+    }
+
+    /// Contribution of the slack of soft constraint `id` to `fval`.
+    fn soft_penalty_of(&self, id: usize, lam: f64) -> f64 {
+        let w = self.soft_w_n(id);
+        if w == 0.0 {
+            return self.rho(id) * lam * lam;
+        }
+        if self.sense[id] & SLACK_FIXED != 0 {
+            return 0.0;
+        }
+        self.rho(id) * (lam * lam - w * w)
+    }
+
+    /// Free soft constraints in the working set.
+    fn free_soft_active(&self) -> usize {
+        if self.n_soft == 0 {
+            return 0;
+        }
+        self.ws[..self.n_active]
+            .iter()
+            .filter(|&&id| self.is_free_soft(id))
+            .count()
     }
 
     /// Normalised reciprocal weight of constraint `id` (0 if hard).
@@ -1097,7 +1202,7 @@ impl Daqp {
     }
 
     fn inner_solve(&mut self) -> Exit {
-        if self.settings.block_patience > 0 && self.block_phase() {
+        if self.settings.block_patience > 0 && self.n_soft == 0 && self.block_phase() {
             Exit::Optimal
         } else {
             self.ldp()
@@ -1479,11 +1584,73 @@ impl Daqp {
         }
     }
 
-    fn add_constraint(&mut self, add_ind: usize, lam: f64) {
+    /// Add a constraint; a soft one with a linear weight gets the slack
+    /// state that `lam` implies (zero while |λ| < w).
+    fn add_constraint(&mut self, add_ind: usize, mut lam: f64) {
+        if self.is_soft(add_ind) {
+            self.sense[add_ind] &= !SLACK_SWITCHED;
+            let w = self.soft_w_n(add_ind);
+            let lower = self.sense[add_ind] & LOWER != 0;
+            if w > 0.0 {
+                self.sense[add_ind] &= !IMMUTABLE;
+                let mag = if (if lower { -lam } else { lam }) >= w {
+                    w
+                } else {
+                    0.0
+                };
+                lam = if lower { -mag } else { mag };
+            }
+            if w > 0.0 && (if lower { -lam } else { lam }) < w {
+                self.sense[add_ind] |= SLACK_FIXED;
+            } else {
+                self.sense[add_ind] &= !SLACK_FIXED;
+            }
+        }
+        self.add_constraint_keep_slack(add_ind, lam);
+    }
+
+    /// Add a constraint keeping the slack state marked in `sense`.
+    fn add_constraint_keep_slack(&mut self, add_ind: usize, lam: f64) {
         self.sense[add_ind] |= ACTIVE;
-        self.update_ldl_add(add_ind);
+        let rho = if self.is_free_soft(add_ind) {
+            self.rho(add_ind)
+        } else {
+            0.0
+        };
+        self.update_ldl_add(add_ind, rho);
         self.ws[self.n_active] = add_ind;
         self.lam[self.n_active] = lam;
+        self.n_active += 1;
+        self.pivot_last();
+    }
+
+    /// Add a violated soft constraint with a linear weight (violation
+    /// `v > 0`) in the slack state of the multiplier it would take alone
+    /// along its new pivot: free if `v > w·d`, else zero (daqp_add_soft).
+    fn add_soft(&mut self, id: usize, v: f64) {
+        let k = self.n_active;
+        let w = self.soft_w_n(id);
+        let mut mag = 0.0;
+        self.sense[id] &= !(SLACK_SWITCHED | IMMUTABLE);
+        self.sense[id] |= SLACK_FIXED | ACTIVE;
+        self.update_ldl_add(id, 0.0);
+        if v > w * self.d[k] {
+            self.sense[id] &= !SLACK_FIXED;
+            self.d[k] += self.rho(id);
+            mag = w;
+            if self.sing_ind == k {
+                let ns_active = 1 + self.free_soft_active();
+                if self.d[k] >= self.settings.sing_tol && k < self.n + ns_active {
+                    self.sing_ind = NONE;
+                }
+            }
+        }
+        self.ws[k] = id;
+        self.lam[k] = if self.sense[id] & LOWER != 0 {
+            -mag
+        } else {
+            mag
+        };
         self.n_active += 1;
         self.pivot_last();
     }
@@ -1509,7 +1676,8 @@ impl Daqp {
             if self.sing_ind != NONE {
                 return;
             }
-            self.add_constraint(ind_old, lam_old);
+            // Reordering only: the slack state is unchanged
+            self.add_constraint_keep_slack(ind_old, lam_old);
         }
     }
 
@@ -1526,7 +1694,9 @@ impl Daqp {
 
     // ─── LDL' updates ────────────────────────────────────────────────────
 
-    fn update_ldl_add(&mut self, add_ind: usize) {
+    /// `rho`: the (normalised) reciprocal weight of a free soft slack,
+    /// added to the new pivot; 0 otherwise.
+    fn update_ldl_add(&mut self, add_ind: usize, rho: f64) {
         self.sing_ind = NONE;
         let n = self.n;
         let k = self.n_active;
@@ -1537,23 +1707,13 @@ impl Daqp {
             let m = self.m;
             let slot = self.gram_col(add_ind);
             let col = &self.gram[slot * m..(slot + 1) * m];
-            sum = col[add_ind]
-                + if self.n_soft > 0 {
-                    self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind]
-                } else {
-                    0.0
-                };
+            sum = col[add_ind] + rho;
             for i in 0..k {
                 self.l[ns + i] = col[self.ws[i]];
             }
         } else {
             let mi = &self.mm[add_ind * n..(add_ind + 1) * n];
-            sum = dot(mi, mi)
-                + if self.n_soft > 0 {
-                    self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind]
-                } else {
-                    0.0
-                };
+            sum = dot(mi, mi) + rho;
             for i in 0..k {
                 let id = self.ws[i];
                 self.l[ns + i] = dot(&self.mm[id * n..(id + 1) * n], mi);
@@ -1590,7 +1750,14 @@ impl Daqp {
                 self.refine_pivot(add_ind, ns);
             }
         }
-        if self.d[k] < self.settings.sing_tol || (k >= n && self.n_soft == 0) {
+        // A free soft slack adds rho to its pivot and so relaxes the rank
+        // condition (more than n rows may be active)
+        let ns_active = if self.n_soft > 0 {
+            self.free_soft_active() + usize::from(rho > 0.0)
+        } else {
+            0
+        };
+        if self.d[k] < self.settings.sing_tol || k >= n + ns_active {
             self.sing_ind = k;
         }
     }
@@ -1719,7 +1886,12 @@ impl Daqp {
         let na = self.n_active;
         let mut disp = arsum(self.reuse_ind);
         for i in self.reuse_ind..na {
-            let s = -self.bound(self.ws[i]) - dot(&self.l[disp..disp + i], &self.xldl[..i]);
+            let id = self.ws[i];
+            let mut s = -self.bound(id) - dot(&self.l[disp..disp + i], &self.xldl[..i]);
+            // Linear weight of a nonzero slack
+            if self.n_soft_l1 > 0 && self.is_free_soft(id) {
+                s -= self.soft_residual(id, 0.0);
+            }
             self.xldl[i] = s;
             disp += i + 1;
         }
@@ -1746,15 +1918,19 @@ impl Daqp {
         self.fval = dot(&self.u, &self.u) + self.soft_penalty();
     }
 
-    /// Σ ρ_i λ_i² over the active soft constraints (0 without any).
-    fn soft_penalty(&self) -> f64 {
+    /// Slack penalties of the active soft constraints in `fval` (0 without
+    /// any); clears the slack-switch marks (a primal step was made).
+    fn soft_penalty(&mut self) -> f64 {
         if self.n_soft == 0 {
             return 0.0;
         }
         let mut s = 0.0;
         for i in 0..self.n_active {
-            let r = self.rho(self.ws[i]);
-            s += r * self.lam_star[i] * self.lam_star[i];
+            let id = self.ws[i];
+            if self.is_soft(id) {
+                s += self.soft_penalty_of(id, self.lam_star[i]);
+                self.sense[id] &= !SLACK_SWITCHED;
+            }
         }
         s
     }
@@ -1892,25 +2068,63 @@ impl Daqp {
             self.sense[add_ind] |= LOWER;
         }
         std::mem::swap(&mut self.lam, &mut self.lam_star);
-        self.add_constraint(add_ind, if is_upper { -min_val } else { min_val });
+        if self.n_soft_l1 > 0 && self.is_soft(add_ind) && self.soft_w_n(add_ind) > 0.0 {
+            self.add_soft(add_ind, -min_val);
+        } else {
+            self.add_constraint(add_ind, if is_upper { -min_val } else { min_val });
+        }
         true
     }
 
+    /// Lower bound Σ ρ_i p_i² (free soft slacks) on the dual curvature
+    /// along the singular direction p = lam_star; zero if the slacks only
+    /// carry rounding (daqp_soft_curvature).
+    fn soft_curvature(&self) -> f64 {
+        let (mut c, mut ps, mut pp) = (0.0, 0.0, 0.0);
+        for i in 0..=self.sing_ind {
+            let id = self.ws[i];
+            let p2 = self.lam_star[i] * self.lam_star[i];
+            pp += p2;
+            if self.is_free_soft(id) {
+                c += self.rho(id) * p2;
+                ps += p2;
+            }
+        }
+        if ps > SOFT_CURV_TOL * pp { c } else { 0.0 }
+    }
+
     /// Step lam toward lam_star (along lam_star if singular) until a
-    /// multiplier reaches zero. Returns false if the full step is taken
-    /// (singular: infeasible), true if a constraint was removed.
+    /// multiplier reaches zero (removal) or, for a soft constraint with a
+    /// linear weight, passes `w` (its slack switches). A singular direction
+    /// through free slacks is blocked by them. Returns false if the full
+    /// step is taken (singular: infeasible), true if the working set changed.
     fn remove_blocking(&mut self) -> bool {
         let singular = self.sing_ind != NONE;
+        let has_l1 = self.n_soft_l1 > 0;
         let tol = if singular {
             self.settings.zero_tol
         } else {
             self.settings.dual_tol
         };
+        let soft_curv = if singular && self.n_soft > 0 {
+            self.soft_curvature()
+        } else {
+            0.0
+        };
+        if singular && self.n_soft > 0 && soft_curv == 0.0 {
+            for i in 0..=self.sing_ind {
+                if self.is_free_soft(self.ws[i]) {
+                    self.lam_star[i] = 0.0;
+                }
+            }
+        }
         let na = self.n_active;
         let mut alpha = INF;
         let mut rm_ind = NONE;
+        let mut rm_target = 0.0;
         for i in 0..na {
-            let s = self.sense[self.ws[i]];
+            let id = self.ws[i];
+            let s = self.sense[id];
             if s & IMMUTABLE != 0 {
                 continue;
             }
@@ -1920,19 +2134,66 @@ impl Daqp {
             } else {
                 self.lam_star[i]
             };
-            if ystar >= -tol {
-                continue;
+            let mut target;
+            if !has_l1 || !self.is_soft(id) {
+                if ystar >= -tol {
+                    continue;
+                }
+                target = 0.0;
+            } else {
+                // The multiplier is confined to [0, w] while the slack is zero
+                // and to [w, inf) otherwise; the state switches when it leaves
+                let w = self.soft_w_n(id);
+                let fixed = s & SLACK_FIXED != 0;
+                target = if fixed { 0.0 } else { w };
+                if ystar >= (if singular { 0.0 } else { target }) - tol {
+                    if !fixed || w == 0.0 || ystar <= (if singular { 0.0 } else { w }) + tol {
+                        continue;
+                    }
+                    target = w; // A zero slack is released
+                }
+                // Switching back at w without a primal step is rounding
+                let y = if lower { -self.lam[i] } else { self.lam[i] };
+                if !singular
+                    && w > 0.0
+                    && target == w
+                    && s & SLACK_SWITCHED != 0
+                    && y == w
+                    && w - ystar <= 1e-6 * (1.0 + w)
+                {
+                    continue;
+                }
             }
             let y = if lower { -self.lam[i] } else { self.lam[i] };
             let p = if singular { ystar } else { ystar - y };
-            let cand = -y / p;
+            let mut cand = (target - y) / p;
+            if target != 0.0 && cand < 0.0 {
+                cand = 0.0;
+            }
             if cand < alpha {
                 alpha = cand;
                 rm_ind = i;
+                rm_target = target;
             }
         }
         if rm_ind == NONE {
+            if soft_curv > 0.0 {
+                // Blocked by the slacks (only when singular)
+                let si = self.sing_ind;
+                if self.d[si] < soft_curv {
+                    self.d[si] = soft_curv;
+                }
+                if self.reuse_ind > si {
+                    self.reuse_ind = si;
+                }
+                self.sing_ind = NONE;
+                return true;
+            }
             return false;
+        }
+        // A zero-length switch cannot make progress when the CSP is singular
+        if singular && alpha <= 0.0 {
+            rm_target = 0.0;
         }
         if singular {
             for i in 0..na {
@@ -1944,7 +2205,49 @@ impl Daqp {
             }
         }
         self.sing_ind = NONE;
-        self.remove_constraint(rm_ind);
+        let id = self.ws[rm_ind];
+        if rm_target == 0.0 {
+            self.remove_constraint(rm_ind);
+            if has_l1 {
+                for i in 0..self.n_active {
+                    self.sense[self.ws[i]] &= !SLACK_SWITCHED;
+                }
+            }
+            return true;
+        }
+        // The slack switches state: only rho on the diagonal changes
+        let lam = if self.sense[id] & LOWER != 0 {
+            -rm_target
+        } else {
+            rm_target
+        };
+        let release = self.sense[id] & SLACK_FIXED != 0;
+        if release {
+            self.sense[id] &= !SLACK_FIXED;
+        } else {
+            self.sense[id] |= SLACK_FIXED;
+        }
+        self.sense[id] |= SLACK_SWITCHED;
+        if rm_ind == self.n_active - 1 && !singular {
+            // The last pivot: nothing else depends on it
+            let rho = self.rho(id);
+            self.d[rm_ind] += if release { rho } else { -rho };
+            self.lam[rm_ind] = lam;
+            if self.reuse_ind > rm_ind {
+                self.reuse_ind = rm_ind;
+            }
+            let ns_active = self.free_soft_active();
+            if self.d[rm_ind] < self.settings.sing_tol || rm_ind >= self.n + ns_active {
+                self.sing_ind = rm_ind;
+            } else {
+                self.pivot_last();
+            }
+        } else {
+            self.remove_constraint(rm_ind);
+            if self.sing_ind == NONE {
+                self.add_constraint_keep_slack(id, lam);
+            }
+        }
         true
     }
 
@@ -1956,7 +2259,18 @@ impl Daqp {
         }
         solve_lt(&self.l, &mut self.lam_star, s);
         self.lam_star[s] = 1.0;
-        if self.sense[self.ws[s]] & LOWER != 0 {
+        // Orient as a descent direction (a zero slack at w points the other way)
+        let id = self.ws[s];
+        let lower = self.sense[id] & LOWER != 0;
+        let mut flip = lower;
+        if self.is_soft(id) && self.sense[id] & SLACK_FIXED != 0 {
+            let w = self.soft_w_n(id);
+            let y = if lower { -self.lam[s] } else { self.lam[s] };
+            if w > 0.0 && y >= w - self.settings.dual_tol {
+                flip = !lower;
+            }
+        }
+        if flip {
             for x in self.lam_star[..=s].iter_mut() {
                 *x = -*x;
             }
@@ -2016,11 +2330,38 @@ impl Daqp {
         let (mut dl, mut tol) = (0.0, 0.0);
         for i in 0..self.n_active {
             let id = self.ws[i];
+            if self.is_soft(id) {
+                return false;
+            }
             let l = self.lam_star[i];
             dl += l * self.bound(id);
             tol += l.abs() * self.scaling[id];
         }
         -dl > 2.0 * self.fval + self.settings.primal_tol * tol
+    }
+
+    /// Multiplier that re-adds constraint `id` with the slack state marked
+    /// in `sense` (daqp_activate_constraint).
+    fn activation_lam(&self, id: usize) -> f64 {
+        let w = if self.is_soft(id) {
+            self.soft_w_n(id)
+        } else {
+            0.0
+        };
+        let lam = if w > 0.0 {
+            if self.sense[id] & SLACK_FIXED == 0 {
+                w + 1.0
+            } else {
+                0.9 * w
+            }
+        } else {
+            1.0
+        };
+        if self.sense[id] & LOWER != 0 {
+            -lam
+        } else {
+            lam
+        }
     }
 
     /// Activate the constraints that are marked active (equalities first).
@@ -2056,7 +2397,8 @@ impl Daqp {
             if s & ACTIVE == 0 || s & IMMUTABLE != 0 {
                 continue;
             }
-            self.add_constraint(i, if s & LOWER != 0 { -1.0 } else { 1.0 });
+            let lam = self.activation_lam(i);
+            self.add_constraint(i, lam);
             if self.sing_ind != NONE {
                 self.drop_singular_last();
                 for j in i + 1..m {
@@ -2076,8 +2418,11 @@ impl Daqp {
         self.reuse_ind = 0;
         for i in 0..na {
             let id = self.ws[i];
-            self.xldl[i] =
-                dot(self.row(id), &self.u) - self.bound(id) - self.rho(id) * self.lam_star[i];
+            let mut r = dot(self.row(id), &self.u) - self.bound(id);
+            if self.is_free_soft(id) {
+                r -= self.soft_residual(id, self.lam_star[i]);
+            }
+            self.xldl[i] = r;
         }
         self.solve_working_set();
         for i in 0..na {
