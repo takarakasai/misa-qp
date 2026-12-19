@@ -19,8 +19,48 @@ const BIG: f64 = 1e30;
 
 #[test]
 fn soft_constraints_match_explicit_slacks() {
-    let mut rng = Lcg(0x5eed_50f7);
-    let (n, mh, ms) = (6, 2, 5);
+    check(0x5eed_50f7, |_| 0.0, 20);
+}
+
+/// Linear (L1) weights: small (slacks often nonzero), mixed, and large
+/// (exact penalty: the hard solution whenever it is feasible).
+#[test]
+fn l1_soft_constraints_match_explicit_slacks() {
+    check(0x11_50f7, |r| 0.05 + 0.5 * r.next().abs(), 10);
+    check(
+        0x22_50f7,
+        |r| {
+            if r.next() > 0.0 {
+                3.0 * r.next().abs()
+            } else {
+                0.0
+            }
+        },
+        10,
+    );
+    check(0x33_50f7, |_| 1e3, 0);
+}
+
+fn check(seed: u64, weight: impl FnMut(&mut Lcg) -> f64, min_violated: usize) {
+    check_dims(seed, (6, 2, 5), weight, min_violated);
+}
+
+/// More soft rows than variables (the working set exceeds n).
+#[test]
+fn many_soft_rows() {
+    check_dims(0x44_50f7, (4, 1, 9), |_| 0.0, 20);
+    check_dims(0x55_50f7, (4, 1, 9), |r| 0.2 * r.next().abs(), 20);
+    check_dims(0x66_50f7, (3, 0, 12), |r| 0.5 + 0.5 * r.next(), 20);
+}
+
+fn check_dims(
+    seed: u64,
+    dims: (usize, usize, usize),
+    mut weight: impl FnMut(&mut Lcg) -> f64,
+    min_violated: usize,
+) {
+    let mut rng = Lcg(seed);
+    let (n, mh, ms) = dims;
     let m = mh + ms;
     let mut violated = 0;
     for trial in 0..40 {
@@ -38,6 +78,7 @@ fn soft_constraints_match_explicit_slacks() {
             }
         }
         let rho: Vec<f64> = (0..ms).map(|_| 0.05 + rng.next().abs()).collect();
+        let lw: Vec<f64> = (0..ms).map(|_| weight(&mut rng)).collect();
         let mut d_soft = Daqp::new(Settings::default());
         let mut d_expl = Daqp::new(Settings::default());
         for step in 0..3 {
@@ -47,9 +88,11 @@ fn soft_constraints_match_explicit_slacks() {
             let bl: Vec<f64> = bu.iter().map(|b| -b).collect();
             if step == 0 {
                 d_soft.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+                let mut r = vec![0.0; mh];
+                r.extend(&rho);
                 let mut w = vec![0.0; mh];
-                w.extend(&rho);
-                d_soft.set_soft(&w);
+                w.extend(&lw);
+                d_soft.set_soft_weights(&r, &w);
             } else {
                 d_soft.update_matrices(&h, &a).unwrap();
                 d_soft.update_vectors(&f, &bu, &bl).unwrap();
@@ -66,6 +109,7 @@ fn soft_constraints_match_explicit_slacks() {
             }
             let mut fe = vec![0.0; ne];
             fe[..n].copy_from_slice(&f);
+            fe[n..].copy_from_slice(&lw);
             let mut ae = vec![0.0; me * ne];
             let (mut bue, mut ble) = (vec![BIG; me], vec![-BIG; me]);
             for r in 0..mh {
@@ -107,7 +151,7 @@ fn soft_constraints_match_explicit_slacks() {
                 for i in 0..ms {
                     let ax: f64 = (0..n).map(|k| a[(mh + i) * n + k] * x[k]).sum();
                     let v = (ax - bu[mh + i]).max(bl[mh + i] - ax).max(0.0);
-                    o += 0.5 * v * v / rho[i];
+                    o += lw[i] * v + 0.5 * v * v / rho[i];
                 }
                 o
             };
@@ -138,7 +182,7 @@ fn soft_constraints_match_explicit_slacks() {
         }
     }
     assert!(
-        violated > 20,
+        violated >= min_violated,
         "the soft rows should be violated in many cases ({violated})"
     );
 }
