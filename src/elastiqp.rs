@@ -1,8 +1,8 @@
 //! Elastic dual active-set QP solver: a Rust port of the `das` backend of
 //! ElastiQP (Morton et al., "ElastiQP: an always-feasible QP solver for
 //! constrained robot control", arXiv:2609.19080;
-//! <https://github.com/StanfordASL/elastiqp>, Apache-2.0, ported from
-//! v0.2.1), itself built on DAQP's dual active-set method.
+//! <https://github.com/StanfordASL/elastiqp>, Apache-2.0, Copyright 2026
+//! Daniel Morton; ported from v0.2.1 and modified), itself built on DAQP's dual active-set method.
 //!
 //! Problem:
 //!
@@ -236,8 +236,96 @@ fn ruiz_drift(f: &[f64], mut worst: f64) -> f64 {
     worst
 }
 
+/// `max |v_i|` (0 for an empty slice), four lanes at a time.
 fn max_abs(v: &[f64]) -> f64 {
-    v.iter().fold(0.0f64, |m, x| m.max(x.abs()))
+    let mut m = [0.0f64; 4];
+    let mut c = v.chunks_exact(4);
+    for x in &mut c {
+        for l in 0..4 {
+            let a = x[l].abs();
+            if a > m[l] {
+                m[l] = a;
+            }
+        }
+    }
+    for x in c.remainder() {
+        let a = x.abs();
+        if a > m[0] {
+            m[0] = a;
+        }
+    }
+    m[0].max(m[1]).max(m[2].max(m[3]))
+}
+
+/// `f_k ← max(f_k, |col_k|)`.
+#[inline]
+fn fold_max_abs(f: &mut [f64], col: &[f64]) {
+    for (f, a) in f.iter_mut().zip(col) {
+        let a = a.abs();
+        if a > *f {
+            *f = a;
+        }
+    }
+}
+
+/// Columns `cols` of the `n × ·` column-major `dst` ← `L⁻¹ ·` the same
+/// columns of `src`, for the row-major lower triangular `L`: the columns
+/// are gathered into the rows of `buf` so that the substitution runs along
+/// contiguous rows (vectorised), then scattered back.
+fn chol_solve_l_cols(
+    l: &[f64],
+    n: usize,
+    src: &[f64],
+    dst: &mut [f64],
+    cols: &[usize],
+    buf: &mut Vec<f64>,
+) {
+    // Blocks of columns small enough for the working rows to stay in cache.
+    const BLOCK: usize = 32;
+    for cols in cols.chunks(BLOCK) {
+        let w = cols.len();
+        if w < 4 {
+            for &j in cols {
+                dst[j * n..(j + 1) * n].copy_from_slice(&src[j * n..(j + 1) * n]);
+                chol_solve_l(l, n, &mut dst[j * n..(j + 1) * n]);
+            }
+            continue;
+        }
+        buf.resize(n * w, 0.0);
+        for (c, &j) in cols.iter().enumerate() {
+            for (k, v) in src[j * n..(j + 1) * n].iter().enumerate() {
+                buf[k * w + c] = *v;
+            }
+        }
+        for i in 0..n {
+            let (done, rest) = buf.split_at_mut(i * w);
+            let row = &mut rest[..w];
+            for j in 0..i {
+                axmy(row, l[i * n + j], &done[j * w..(j + 1) * w]);
+            }
+            let d = l[i * n + i];
+            for v in row.iter_mut() {
+                *v /= d;
+            }
+        }
+        for (c, &j) in cols.iter().enumerate() {
+            for (k, v) in dst[j * n..(j + 1) * n].iter_mut().enumerate() {
+                *v = buf[k * w + c];
+            }
+        }
+    }
+}
+
+/// `v ← src`, reusing the allocation.
+fn copy_into(v: &mut Vec<f64>, src: &[f64]) {
+    v.clear();
+    v.extend_from_slice(src);
+}
+
+/// `v ← [x; len]`, reusing the allocation.
+fn refill<T: Clone>(v: &mut Vec<T>, len: usize, x: T) {
+    v.clear();
+    v.resize(len, x);
 }
 
 /// ElastiQP's dual active-set solver, with the data of the latest problem
@@ -252,6 +340,10 @@ pub struct ElastiQp {
     // User-frame data. `ct` is n × mp column-major: column j = constraint
     // row j (equalities first).
     hm: Vec<f64>,
+    // The matrices as last given (for change detection).
+    h_raw: Vec<f64>,
+    ae_raw: Vec<f64>,
+    ai_raw: Vec<f64>,
     c: Vec<f64>,
     ct: Vec<f64>,
     rhs: Vec<f64>,
@@ -289,7 +381,7 @@ pub struct ElastiQp {
     fr: Vec<f64>,
     xu: Vec<f64>,
     eig_work: Vec<f64>,
-    tmp_n: Vec<f64>,
+    tbuf: Vec<f64>,
     changed: Vec<usize>,
     rows: Vec<usize>,
     state: Vec<RowState>,
@@ -348,10 +440,13 @@ impl ElastiQp {
         self.m = m;
         self.p = pi;
         self.mp = mp;
-        self.hm = vec![0.0; n * n];
+        refill(&mut self.hm, n * n, 0.0);
         self.store_h(p.h);
-        self.c = p.c.to_vec();
-        self.ct = vec![0.0; n * mp];
+        copy_into(&mut self.h_raw, p.h);
+        copy_into(&mut self.ae_raw, p.ae);
+        copy_into(&mut self.ai_raw, p.ai);
+        copy_into(&mut self.c, p.c);
+        refill(&mut self.ct, n * mp, 0.0);
         for j in 0..m {
             for k in 0..n {
                 self.ct[j * n + k] = p.ae[j + k * m];
@@ -362,75 +457,76 @@ impl ElastiQp {
                 self.ct[(m + j) * n + k] = p.ai[j + k * pi];
             }
         }
-        self.rhs = [p.be, p.bi].concat();
-        self.penalty = penalty.to_vec();
-        self.dx = vec![1.0; n];
-        self.dr = vec![1.0; mp];
+        copy_into(&mut self.rhs, p.be);
+        self.rhs.extend_from_slice(p.bi);
+        copy_into(&mut self.penalty, penalty);
+        refill(&mut self.dx, n, 1.0);
+        refill(&mut self.dr, mp, 1.0);
         self.cscale = 1.0;
         self.scaled_valid = false;
         self.eq_infeas = 0.0;
 
-        self.hs = vec![0.0; n * n];
-        self.cts = vec![0.0; n * mp];
-        self.chol = vec![0.0; n * n];
-        self.cs = vec![0.0; n];
-        self.rhss = vec![0.0; mp];
-        self.ws = vec![0.0; pi];
-        self.fx = vec![0.0; n];
-        self.fr = vec![0.0; mp];
-        self.xu = vec![0.0; n];
-        self.eig_work = vec![0.0; n];
-        self.tmp_n = vec![0.0; n];
-        self.changed = Vec::with_capacity(mp);
-        self.warm_x = vec![0.0; n];
-        self.warm_y = vec![0.0; m];
-        self.warm_z = vec![0.0; pi];
-        self.mt = vec![0.0; n * mp];
-        self.scale = vec![1.0; mp];
-        self.hi = vec![INF; mp];
-        self.d = vec![0.0; mp];
-        self.v = vec![0.0; n];
-        self.u = vec![0.0; n];
-        self.u_s = vec![0.0; n];
-        self.mu = vec![0.0; mp];
-        self.x = vec![0.0; n];
-        self.xc = vec![0.0; n];
-        self.state = vec![RowState::Inactive; mp];
+        refill(&mut self.hs, n * n, 0.0);
+        refill(&mut self.cts, n * mp, 0.0);
+        refill(&mut self.chol, n * n, 0.0);
+        refill(&mut self.cs, n, 0.0);
+        refill(&mut self.rhss, mp, 0.0);
+        refill(&mut self.ws, pi, 0.0);
+        refill(&mut self.fx, n, 0.0);
+        refill(&mut self.fr, mp, 0.0);
+        refill(&mut self.xu, n, 0.0);
+        refill(&mut self.eig_work, n, 0.0);
+        self.changed.clear();
+        self.changed.reserve(mp);
+        refill(&mut self.warm_x, n, 0.0);
+        refill(&mut self.warm_y, m, 0.0);
+        refill(&mut self.warm_z, pi, 0.0);
+        refill(&mut self.mt, n * mp, 0.0);
+        refill(&mut self.scale, mp, 1.0);
+        refill(&mut self.hi, mp, INF);
+        refill(&mut self.d, mp, 0.0);
+        refill(&mut self.v, n, 0.0);
+        refill(&mut self.u, n, 0.0);
+        refill(&mut self.u_s, n, 0.0);
+        refill(&mut self.mu, mp, 0.0);
+        refill(&mut self.x, n, 0.0);
+        refill(&mut self.xc, n, 0.0);
+        refill(&mut self.state, mp, RowState::Inactive);
         for s in &mut self.state[..m] {
             *s = RowState::Equality;
         }
-        self.lam_full = vec![0.0; mp];
+        refill(&mut self.lam_full, mp, 0.0);
 
         let kmax = n + 1;
         self.kmax = kmax;
-        self.w = Vec::with_capacity(kmax + 1);
-        self.rows = Vec::with_capacity(kmax + 1);
-        self.l = vec![0.0; kmax * kmax];
-        self.gram = vec![0.0; kmax * kmax];
-        self.dd = vec![0.0; kmax];
-        self.lam = vec![0.0; kmax];
-        self.lam_star = vec![0.0; kmax];
-        self.dir = vec![0.0; kmax];
-        self.work = vec![0.0; kmax.max(n)];
+        self.w.clear();
+        self.w.reserve(kmax + 1);
+        self.rows.clear();
+        self.rows.reserve(kmax + 1);
+        refill(&mut self.l, kmax * kmax, 0.0);
+        refill(&mut self.gram, kmax * kmax, 0.0);
+        refill(&mut self.dd, kmax, 0.0);
+        refill(&mut self.lam, kmax, 0.0);
+        refill(&mut self.lam_star, kmax, 0.0);
+        refill(&mut self.dir, kmax, 0.0);
+        refill(&mut self.work, kmax.max(n), 0.0);
 
         self.h_dirty = true;
         self.penalty_dirty = false;
-        self.col_dirty = vec![true; mp];
+        refill(&mut self.col_dirty, mp, true);
         self.rhs_dirty = true;
         self.have_solution = false;
         self.explicit_warm = false;
         self.eps = 0.0;
-        self.tol = vec![0.0; mp];
-        self.res = vec![0.0; mp];
-        self.w_hx = vec![0.0; n];
-        self.sol = Solution {
-            x: vec![0.0; n],
-            y: vec![0.0; m],
-            z: vec![0.0; pi],
-            t: vec![0.0; pi],
-            z_t: vec![0.0; pi],
-            ..Default::default()
-        };
+        refill(&mut self.tol, mp, 0.0);
+        refill(&mut self.res, mp, 0.0);
+        refill(&mut self.w_hx, n, 0.0);
+        refill(&mut self.sol.x, n, 0.0);
+        refill(&mut self.sol.y, m, 0.0);
+        refill(&mut self.sol.z, pi, 0.0);
+        refill(&mut self.sol.t, pi, 0.0);
+        refill(&mut self.sol.z_t, pi, 0.0);
+        self.sol.status = Status::Unsolved;
     }
 
     /// Whether `p` has the dimensions of the problem set up last.
@@ -483,20 +579,9 @@ impl ElastiQp {
 
     /// Hessian (`n × n`); unchanged bits are ignored.
     pub fn set_h(&mut self, h: &[f64]) {
-        let n = self.n;
-        assert_eq!(h.len(), n * n);
-        // Compare with the symmetrised copy: for a symmetric input this is
-        // a bit-for-bit test.
-        let mut same = true;
-        'outer: for i in 0..n {
-            for j in 0..n {
-                if (0.5 * (h[i * n + j] + h[j * n + i])).to_bits() != self.hm[i * n + j].to_bits() {
-                    same = false;
-                    break 'outer;
-                }
-            }
-        }
-        if !same {
+        assert_eq!(h.len(), self.n * self.n);
+        if !same_bits(&self.h_raw, h) {
+            self.h_raw.copy_from_slice(h);
             self.store_h(h);
             self.h_dirty = true;
         }
@@ -510,7 +595,10 @@ impl ElastiQp {
     }
     /// Equality matrix, column-major `m × n`; only changed rows are updated.
     pub fn set_ae(&mut self, ae: &[f64]) {
-        self.set_rows(ae, self.m, 0);
+        if !same_bits(&self.ae_raw, ae) {
+            self.ae_raw.copy_from_slice(ae);
+            self.set_rows(ae, self.m, 0);
+        }
     }
     pub fn set_be(&mut self, be: &[f64]) {
         let m = self.m;
@@ -522,7 +610,10 @@ impl ElastiQp {
     /// Inequality matrix, column-major `p × n`; only changed rows are
     /// updated.
     pub fn set_ai(&mut self, ai: &[f64]) {
-        self.set_rows(ai, self.p, self.m);
+        if !same_bits(&self.ai_raw, ai) {
+            self.ai_raw.copy_from_slice(ai);
+            self.set_rows(ai, self.p, self.m);
+        }
     }
     pub fn set_bi(&mut self, bi: &[f64]) {
         let m = self.m;
@@ -817,9 +908,17 @@ impl ElastiQp {
                 return false;
             }
         }
-        self.mt.copy_from_slice(&self.cts);
+        self.changed.clear();
+        self.changed.extend(0..self.mp);
+        chol_solve_l_cols(
+            &self.chol,
+            n,
+            &self.cts,
+            &mut self.mt,
+            &self.changed,
+            &mut self.tbuf,
+        );
         for i in 0..self.mp {
-            chol_solve_l(&self.chol, n, &mut self.mt[i * n..(i + 1) * n]);
             self.normalize_row(i);
         }
         self.rows_updated = self.mp;
@@ -913,10 +1012,16 @@ impl ElastiQp {
             }
         }
         let mut sat_changed = false;
+        chol_solve_l_cols(
+            &self.chol,
+            n,
+            &self.cts,
+            &mut self.mt,
+            &self.changed,
+            &mut self.tbuf,
+        );
         for j in 0..self.changed.len() {
             let i = self.changed[j];
-            self.mt[i * n..(i + 1) * n].copy_from_slice(&self.cts[i * n..(i + 1) * n]);
-            chol_solve_l(&self.chol, n, &mut self.mt[i * n..(i + 1) * n]);
             self.normalize_row(i);
             self.rows_updated += 1;
             match self.state[i] {
@@ -955,18 +1060,14 @@ impl ElastiQp {
     /// far they are from equilibrated.
     fn scaling_pass(&mut self) -> f64 {
         let n = self.n;
+        // Hs is symmetric: column maxima = row maxima.
         for k in 0..n {
             self.fx[k] = max_abs(&self.hs[k * n..(k + 1) * n]);
         }
         for j in 0..self.mp {
             let col = &self.cts[j * n..(j + 1) * n];
-            let mut cm: f64 = 0.0;
-            for k in 0..n {
-                let a = col[k].abs();
-                self.fx[k] = self.fx[k].max(a);
-                cm = cm.max(a);
-            }
-            self.fr[j] = cm;
+            fold_max_abs(&mut self.fx, col);
+            self.fr[j] = max_abs(col);
         }
         ruiz_factors(&mut self.fx).max(ruiz_factors(&mut self.fr))
     }
@@ -997,14 +1098,16 @@ impl ElastiQp {
                 if self.scaling_pass() <= self.settings.ruiz_tol {
                     break;
                 }
-                for i in 0..n {
-                    for j in 0..n {
-                        self.hs[i * n + j] *= self.fx[i] * self.fx[j];
+                for (i, row) in self.hs.chunks_exact_mut(n).enumerate() {
+                    let fi = self.fx[i];
+                    for (h, fj) in row.iter_mut().zip(&self.fx) {
+                        *h = fi * *h * fj;
                     }
                 }
-                for j in 0..self.mp {
-                    for k in 0..n {
-                        self.cts[j * n + k] *= self.fx[k] * self.fr[j];
+                for (j, col) in self.cts.chunks_exact_mut(n).enumerate() {
+                    let fr = self.fr[j];
+                    for (c, fk) in col.iter_mut().zip(&self.fx) {
+                        *c = fk * *c * fr;
                     }
                 }
                 for k in 0..n {
@@ -1040,14 +1143,26 @@ impl ElastiQp {
 
     fn apply_matrix_scaling(&mut self) {
         let n = self.n;
-        for i in 0..n {
-            for j in 0..n {
-                self.hs[i * n + j] = self.cscale * self.dx[i] * self.hm[i * n + j] * self.dx[j];
+        for (i, (hs, hm)) in self
+            .hs
+            .chunks_exact_mut(n)
+            .zip(self.hm.chunks_exact(n))
+            .enumerate()
+        {
+            let ci = self.cscale * self.dx[i];
+            for ((h, m), dj) in hs.iter_mut().zip(hm).zip(&self.dx) {
+                *h = ci * m * dj;
             }
         }
-        for j in 0..self.mp {
-            for k in 0..n {
-                self.cts[j * n + k] = self.dx[k] * self.ct[j * n + k] * self.dr[j];
+        for (j, (cts, ct)) in self
+            .cts
+            .chunks_exact_mut(n)
+            .zip(self.ct.chunks_exact(n))
+            .enumerate()
+        {
+            let dr = self.dr[j];
+            for ((c, a), dk) in cts.iter_mut().zip(ct).zip(&self.dx) {
+                *c = dk * a * dr;
             }
         }
         for i in 0..self.p {
