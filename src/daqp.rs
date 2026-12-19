@@ -64,6 +64,81 @@ const PIVOT_REFINE_GAIN: f64 = 1e2;
 const PIVOT_REFINE_DECREASE: f64 = 0.1;
 const ADD_NOISE_GAIN: f64 = 10.0;
 const REFINE_COND: f64 = 1e6;
+/// Up to this many variables the factor of `H` and `M` are formed with
+/// dense loops on stack arrays (the sparse-extent bookkeeping costs more
+/// than it saves on small problems).
+const DENSE_N: usize = 16;
+type Small = [[f64; DENSE_N]; DENSE_N];
+
+/// Cholesky factor `R` of `sym(H) + eps I` (upper), then its inverse, in
+/// `u` (rows `0..n`, columns `i..n`); `rn2[i]` is the squared norm of row
+/// `i` of the inverse. Returns the smallest and largest pivot, or `None`
+/// for a pivot below `zero_tol`.
+fn chol_inv_small(
+    h: &[f64],
+    n: usize,
+    eps: f64,
+    zero_tol: f64,
+    u: &mut Small,
+    rn2: &mut [f64; DENSE_N],
+) -> Option<(f64, f64)> {
+    assert!(n <= DENSE_N && h.len() >= n * n);
+    for i in 0..n {
+        let hi = &h[i * n..(i + 1) * n];
+        let ui = &mut u[i];
+        ui[i] = hi[i] + eps;
+        for j in i + 1..n {
+            ui[j] = 0.5 * (hi[j] + h[j * n + i]);
+        }
+    }
+    let (mut min_piv, mut max_piv) = (f64::INFINITY, 0.0f64);
+    for i in 0..n {
+        let piv = u[i][i];
+        if piv.is_nan() || piv <= zero_tol {
+            return None;
+        }
+        min_piv = min_piv.min(piv);
+        max_piv = max_piv.max(piv);
+        let p = piv.sqrt();
+        let inv = 1.0 / p;
+        u[i][i] = p;
+        for j in i + 1..n {
+            u[i][j] *= inv;
+        }
+        let (top, bot) = u.split_at_mut(i + 1);
+        let ri = &top[i];
+        for k in i + 1..n {
+            let rik = ri[k];
+            if rik != 0.0 {
+                let rk = &mut bot[k - i - 1];
+                for j in k..n {
+                    rk[j] -= rik * ri[j];
+                }
+            }
+        }
+    }
+    // Rinv[i][j] = -(sum_{k=i+1..=j} R[i][k] Rinv[k][j]) / R[i][i]
+    for i in (0..n).rev() {
+        let (top, bot) = u.split_at_mut(i + 1);
+        let ri = &mut top[i];
+        let inv = 1.0 / ri[i];
+        let mut nrm = inv * inv;
+        // Right to left: column j reads R[i][k] for k <= j only, which are
+        // not replaced yet.
+        for j in (i + 1..n).rev() {
+            let mut s = ri[j] * bot[j - i - 1][j];
+            for k in i + 1..j {
+                s += ri[k] * bot[k - i - 1][j];
+            }
+            let v = -s * inv;
+            ri[j] = v;
+            nrm += v * v;
+        }
+        ri[i] = inv;
+        rn2[i] = nrm;
+    }
+    Some((min_piv, max_piv))
+}
 const REFINE_GAIN: f64 = 1e3;
 
 #[inline(always)]
@@ -393,6 +468,13 @@ pub struct Daqp {
     r_dirty: Vec<u64>,
     m_valid: bool,
     row_dirty: Vec<bool>,
+    /// Matrix updates in a row that could reuse no row of M; change
+    /// detection is skipped while this is large (and tried again now and
+    /// then), since comparing costs more than it saves when every row
+    /// changes every tick.
+    reuse_miss: u32,
+    /// `a_nz` is out of date for rows that were not compared.
+    nz_stale: bool,
     /// Last nonzero column of each row of R (then of its inverse)
     rext: Vec<usize>,
     last_iterations: usize,
@@ -699,6 +781,8 @@ impl Daqp {
         self.bl.resize(m, 0.0);
         self.rinv.resize(arsum(n), 0.0);
         self.m_valid = false;
+        self.reuse_miss = 0;
+        self.nz_stale = true;
         self.rext.clear();
         self.rext.resize(n, 0);
         self.mm.resize(m * n, 0.0);
@@ -902,24 +986,34 @@ impl Daqp {
         // of their nonzeros
         let mw = n.div_ceil(64).max(1);
         let reuse = std::mem::replace(&mut self.m_valid, false);
-        self.a_nz.resize(m * mw, 0);
+        let detect = reuse && (self.reuse_miss < 2 || self.reuse_miss.is_multiple_of(16));
         self.row_dirty.clear();
         self.row_dirty.resize(m, true);
-        for row in 0..m {
-            let (new, old) = (
-                &a[row * n..(row + 1) * n],
-                &mut self.a[row * n..(row + 1) * n],
-            );
-            if reuse && same_bits(new, old) {
-                self.row_dirty[row] = false;
-                continue;
+        if detect {
+            self.a_nz.resize(m * mw, 0);
+            let stale = std::mem::replace(&mut self.nz_stale, false);
+            for row in 0..m {
+                let (new, old) = (
+                    &a[row * n..(row + 1) * n],
+                    &mut self.a[row * n..(row + 1) * n],
+                );
+                if same_bits(new, old) {
+                    self.row_dirty[row] = false;
+                    if !stale {
+                        continue;
+                    }
+                } else {
+                    old.copy_from_slice(new);
+                }
+                let nz = &mut self.a_nz[row * mw..(row + 1) * mw];
+                nz.fill(0);
+                for (k, &v) in new.iter().enumerate() {
+                    nz[k / 64] |= u64::from(v != 0.0) << (k % 64);
+                }
             }
-            old.copy_from_slice(new);
-            let nz = &mut self.a_nz[row * mw..(row + 1) * mw];
-            nz.fill(0);
-            for (k, &v) in new.iter().enumerate() {
-                nz[k / 64] |= u64::from(v != 0.0) << (k % 64);
-            }
+        } else {
+            self.a[..m * n].copy_from_slice(&a[..m * n]);
+            self.nz_stale = true;
         }
         // R (upper Cholesky factor of H), in place in the packed rinv. A
         // singular H is shifted by eps I (and solved by proximal iterations).
@@ -931,54 +1025,65 @@ impl Daqp {
         }
         let mut eps = 0.0;
         let mut tries = 0;
+        let small = n <= DENSE_N;
+        let mut u: Small = [[0.0; DENSE_N]; DENSE_N];
+        let mut rn2 = [0.0; DENSE_N];
         loop {
-            let r = &mut self.rinv;
-            for i in 0..n {
-                r[off(i) + i] = h[i * n + i] + eps;
-                for j in i + 1..n {
-                    r[off(i) + j] = 0.5 * (h[i * n + j] + h[j * n + i]);
+            if small {
+                let rel = if eps > 0.0 { zero_tol.sqrt() } else { zero_tol };
+                match chol_inv_small(h, n, eps, zero_tol, &mut u, &mut rn2) {
+                    Some((lo, hi)) if lo > rel * hi => break,
+                    _ => {}
                 }
-            }
-            let (mut min_piv, mut max_piv) = (f64::INFINITY, 0.0f64);
-            let mut ok = true;
-            for i in 0..n {
-                let tail = &mut r[off(i) + i..];
-                let piv = tail[0];
-                if piv.is_nan() || piv <= zero_tol {
-                    ok = false;
+            } else {
+                let r = &mut self.rinv;
+                for i in 0..n {
+                    r[off(i) + i] = h[i * n + i] + eps;
+                    for j in i + 1..n {
+                        r[off(i) + j] = 0.5 * (h[i * n + j] + h[j * n + i]);
+                    }
+                }
+                let (mut min_piv, mut max_piv) = (f64::INFINITY, 0.0f64);
+                let mut ok = true;
+                for i in 0..n {
+                    let tail = &mut r[off(i) + i..];
+                    let piv = tail[0];
+                    if piv.is_nan() || piv <= zero_tol {
+                        ok = false;
+                        break;
+                    }
+                    min_piv = min_piv.min(piv);
+                    max_piv = max_piv.max(piv);
+                    let piv = piv.sqrt();
+                    tail[0] = piv;
+                    let inv = 1.0 / piv;
+                    for x in tail[1..n - i].iter_mut() {
+                        *x *= inv;
+                    }
+                    // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i,
+                    // over the nonzero extent of row i only (a block diagonal or
+                    // banded H keeps its structure).
+                    let (ri, rest) = tail.split_at_mut(n - i);
+                    let ext = ri.iter().rposition(|&x| x != 0.0).unwrap_or(0) + i;
+                    self.rext[i] = ext;
+                    let mut start = 0;
+                    for k in i + 1..=ext {
+                        let rik = ri[k - i];
+                        let len = n - k;
+                        if rik != 0.0 {
+                            axmy(
+                                &mut rest[start..start + ext + 1 - k],
+                                rik,
+                                &ri[k - i..=ext - i],
+                            );
+                        }
+                        start += len;
+                    }
+                }
+                let rel = if eps > 0.0 { zero_tol.sqrt() } else { zero_tol };
+                if ok && min_piv > rel * max_piv {
                     break;
                 }
-                min_piv = min_piv.min(piv);
-                max_piv = max_piv.max(piv);
-                let piv = piv.sqrt();
-                tail[0] = piv;
-                let inv = 1.0 / piv;
-                for x in tail[1..n - i].iter_mut() {
-                    *x *= inv;
-                }
-                // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i,
-                // over the nonzero extent of row i only (a block diagonal or
-                // banded H keeps its structure).
-                let (ri, rest) = tail.split_at_mut(n - i);
-                let ext = ri.iter().rposition(|&x| x != 0.0).unwrap_or(0) + i;
-                self.rext[i] = ext;
-                let mut start = 0;
-                for k in i + 1..=ext {
-                    let rik = ri[k - i];
-                    let len = n - k;
-                    if rik != 0.0 {
-                        axmy(
-                            &mut rest[start..start + ext + 1 - k],
-                            rik,
-                            &ri[k - i..=ext - i],
-                        );
-                    }
-                    start += len;
-                }
-            }
-            let rel = if eps > 0.0 { zero_tol.sqrt() } else { zero_tol };
-            if ok && min_piv > rel * max_piv {
-                break;
             }
             if eps == 0.0 {
                 eps = self.settings.eps_prox.abs().max(zero_tol.sqrt() * hmax);
@@ -1003,44 +1108,56 @@ impl Daqp {
             self.phd.resize(n, 0.0);
         }
         let r = &mut self.rinv;
-        // Invert R in place (upper triangular, row by row from the bottom):
-        // Rinv[i][i] = 1/R[i][i]; Rinv[i][j] = -(sum_{k=i+1..=j} R[i][k] Rinv[k][j]) / R[i][i]
-        for i in (0..n).rev() {
-            let (cur, below) = r.split_at_mut(off(i) + n);
-            let ri = &mut cur[off(i) + i..]; // R[i][i..n]
-            let inv = 1.0 / ri[0];
-            let sc = &mut self.scratch[..n];
-            // sc[j] = sum_k R[i][k] Rinv[k][j], over the nonzeros of row i of
-            // R; rext[k] is the last nonzero of row k of the inverse, k > i.
-            let ext_r = self.rext[i];
-            let mut ext = i;
-            for k in i + 1..=ext_r {
-                if ri[k - i] != 0.0 {
-                    ext = ext.max(self.rext[k]);
+        if small {
+            for i in 0..n {
+                r[off(i) + i..off(i) + n].copy_from_slice(&u[i][i..n]);
+                self.rext[i] = n - 1;
+            }
+        } else {
+            // Invert R in place (upper triangular, row by row from the bottom):
+            // Rinv[i][i] = 1/R[i][i]; Rinv[i][j] = -(sum_{k=i+1..=j} R[i][k] Rinv[k][j]) / R[i][i]
+            for i in (0..n).rev() {
+                let (cur, below) = r.split_at_mut(off(i) + n);
+                let ri = &mut cur[off(i) + i..]; // R[i][i..n]
+                let inv = 1.0 / ri[0];
+                let sc = &mut self.scratch[..n];
+                // sc[j] = sum_k R[i][k] Rinv[k][j], over the nonzeros of row i of
+                // R; rext[k] is the last nonzero of row k of the inverse, k > i.
+                let ext_r = self.rext[i];
+                let mut ext = i;
+                for k in i + 1..=ext_r {
+                    if ri[k - i] != 0.0 {
+                        ext = ext.max(self.rext[k]);
+                    }
                 }
-            }
-            sc[i..=ext].fill(0.0);
-            let mut start = 0;
-            for k in i + 1..=ext_r {
-                let rik = ri[k - i];
-                if rik != 0.0 {
-                    let e = self.rext[k];
-                    axmy(&mut sc[k..=e], -rik, &below[start..start + e + 1 - k]);
+                sc[i..=ext].fill(0.0);
+                let mut start = 0;
+                for k in i + 1..=ext_r {
+                    let rik = ri[k - i];
+                    if rik != 0.0 {
+                        let e = self.rext[k];
+                        axmy(&mut sc[k..=e], -rik, &below[start..start + e + 1 - k]);
+                    }
+                    start += n - k;
                 }
-                start += n - k;
+                ri[0] = inv;
+                for j in i + 1..=ext {
+                    ri[j - i] = -sc[j] * inv;
+                }
+                ri[ext + 1 - i..n - i].fill(0.0);
+                self.rext[i] = ext;
             }
-            ri[0] = inv;
-            for j in i + 1..=ext {
-                ri[j - i] = -sc[j] * inv;
-            }
-            ri[ext + 1 - i..n - i].fill(0.0);
-            self.rext[i] = ext;
         }
         // Conditioning estimate: cond(H) >= max (H^-1)_ii * max H_ii
         let (mut hinv_max, mut hmax) = (0.0f64, 0.0f64);
         for i in 0..n {
-            let row = &r[off(i) + i..off(i) + n];
-            hinv_max = hinv_max.max(dot(row, row));
+            let nrm = if small {
+                rn2[i]
+            } else {
+                let row = &r[off(i) + i..off(i) + n];
+                dot(row, row)
+            };
+            hinv_max = hinv_max.max(nrm);
             hmax = hmax.max(h[i * n + i] + eps);
         }
         self.ill_conditioned = hinv_max * hmax > REFINE_COND;
@@ -1048,7 +1165,7 @@ impl Daqp {
         // Rows of the inverse factor that changed
         self.r_dirty.clear();
         self.r_dirty.resize(mw, 0);
-        if reuse && self.rinv_prev.len() == r.len() {
+        if detect && self.rinv_prev.len() == r.len() {
             for k in 0..n {
                 let rng = off(k) + k..off(k) + n;
                 if !same_bits(&r[rng.clone()], &self.rinv_prev[rng]) {
@@ -1063,26 +1180,57 @@ impl Daqp {
 
         // M = A Rinv, normalised; a row is kept if neither its row of A nor
         // a row of the inverse factor that it uses has changed.
+        let mut kept = 0usize;
         for row in 0..m {
-            if !self.row_dirty[row]
+            if detect
+                && !self.row_dirty[row]
                 && self.a_nz[row * mw..(row + 1) * mw]
                     .iter()
                     .zip(&self.r_dirty)
                     .all(|(a, d)| a & d == 0)
             {
+                kept += 1;
                 continue;
             }
             let ar = &self.a[row * n..(row + 1) * n];
             let mr = &mut self.mm[row * n..(row + 1) * n];
-            mr.fill(0.0);
-            for k in 0..n {
-                let ak = ar[k];
-                if ak != 0.0 {
-                    let e = self.rext[k];
-                    axmy(&mut mr[k..=e], -ak, &r[off(k) + k..=off(k) + e]);
+            let nrm2 = if small {
+                let first = ar.iter().position(|&x| x != 0.0).unwrap_or(n);
+                let single = first + 1 >= n || ar[first + 1..].iter().all(|&x| x == 0.0);
+                if first == n {
+                    mr.fill(0.0);
+                    0.0
+                } else if single {
+                    // A bound-like row: a scaled row of the inverse factor
+                    let ak = ar[first];
+                    mr[..first].fill(0.0);
+                    for (x, &v) in mr[first..].iter_mut().zip(&u[first][first..n]) {
+                        *x = ak * v;
+                    }
+                    ak * ak * rn2[first]
+                } else {
+                    let mut nrm = 0.0;
+                    for (j, x) in mr.iter_mut().enumerate() {
+                        let mut s = 0.0;
+                        for (k, &ak) in ar[..=j].iter().enumerate() {
+                            s += ak * u[k][j];
+                        }
+                        *x = s;
+                        nrm += s * s;
+                    }
+                    nrm
                 }
-            }
-            let nrm2 = dot(mr, mr);
+            } else {
+                mr.fill(0.0);
+                for k in 0..n {
+                    let ak = ar[k];
+                    if ak != 0.0 {
+                        let e = self.rext[k];
+                        axmy(&mut mr[k..=e], -ak, &r[off(k) + k..=off(k) + e]);
+                    }
+                }
+                dot(mr, mr)
+            };
             // Keep the working-set marks (a row that was zero starts afresh)
             let old = self.sense[row];
             let base = if old & ZERO_ROW != 0 { 0 } else { old };
@@ -1102,6 +1250,11 @@ impl Daqp {
             let r = &self.mm[row * n..(row + 1) * n];
             self.mext[row] = r.iter().rposition(|&x| x != 0.0).map_or(0, |p| p + 1);
         }
+        self.reuse_miss = if kept > 0 {
+            0
+        } else {
+            self.reuse_miss.saturating_add(1)
+        };
         self.m_valid = true;
         self.reset_workspace();
         self.pending_activate = true;
@@ -1152,12 +1305,13 @@ impl Daqp {
         // d = S b + M v
         self.reuse_ind = 0;
         self.v_zero = self.v.iter().all(|&x| x == 0.0);
+        if self.v_zero {
+            self.dlower[..m].fill(0.0);
+        } else {
+            mat_vec_ext(&self.mm, n, &self.mext, &self.v, &mut self.dlower[..m]);
+        }
         for i in 0..m {
-            let mv = if self.v_zero {
-                0.0
-            } else {
-                dot(&self.mm[i * n..i * n + self.mext[i]], &self.v)
-            };
+            let mv = self.dlower[i];
             self.dupper[i] = bu[i] * self.scaling[i] + mv;
             self.dlower[i] = bl[i] * self.scaling[i] + mv;
         }
