@@ -22,6 +22,63 @@ use crate::daqp::{Daqp, Exit, Settings, Stats, all_finite, same_bits};
 
 /// Lower bound used for one-sided inequality rows.
 const MINUS_INF: f64 = -1e30;
+const NONE: usize = usize::MAX;
+
+/// Whether row `i` of the column-major `ai` (`mi` rows, `n` columns) is the
+/// exact negation of row `j`.
+fn rows_negated(ai: &[f64], mi: usize, n: usize, i: usize, j: usize) -> bool {
+    (0..n).all(|c| ai[c * mi + i] == -ai[c * mi + j])
+}
+
+/// Pairs of inequality rows that are negations of each other (`a x ≤ u`,
+/// `−a x ≤ l'`): `partner[i] = j` and `partner[j] = i`, `NONE` if unpaired.
+/// Zero rows stay unpaired.
+fn find_pairs(ai: &[f64], mi: usize, n: usize, partner: &mut Vec<usize>) {
+    partner.clear();
+    partner.resize(mi, NONE);
+    // Sign-normalised hash of each row: a row and its negation collide.
+    let mut keys: Vec<(u64, bool, usize)> = Vec::with_capacity(mi);
+    for i in 0..mi {
+        let Some(c0) = (0..n).find(|&c| ai[c * mi + i] != 0.0) else {
+            continue;
+        };
+        let pos = ai[c0 * mi + i] > 0.0;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for c in c0..n {
+            let v = ai[c * mi + i];
+            let v = if v == 0.0 {
+                0.0
+            } else if pos {
+                v
+            } else {
+                -v
+            };
+            h = (h ^ v.to_bits()).wrapping_mul(0x0100_0000_01b3);
+        }
+        keys.push((h, pos, i));
+    }
+    keys.sort_unstable();
+    let mut s = 0;
+    while s < keys.len() {
+        let mut e = s + 1;
+        while e < keys.len() && keys[e].0 == keys[s].0 {
+            e += 1;
+        }
+        // Within a run the rows with a negative leading entry come first.
+        let split = (s..e).find(|&k| keys[k].1).unwrap_or(e);
+        let (neg, pos) = keys[s..e].split_at(split - s);
+        for &(_, _, i) in neg {
+            for &(_, _, j) in pos {
+                if partner[j] == NONE && rows_negated(ai, mi, n, i, j) {
+                    partner[i] = j;
+                    partner[j] = i;
+                    break;
+                }
+            }
+        }
+        s = e;
+    }
+}
 
 /// Stage structure of the inequality rows of a receding-horizon QP (e.g. a
 /// condensed MPC), for the shifted warm start ([`DenseQp::set_stage_shift`]).
@@ -109,6 +166,17 @@ pub struct DenseQp {
     lam: Vec<f64>,
     shift_ids: Vec<usize>,
     shift_lower: Vec<bool>,
+    /// Solver inequality row `r` is `Ai` row `upper[r]` (its `bi` is the
+    /// upper bound) and, when `lower[r] != NONE`, also the negation of `Ai`
+    /// row `lower[r]` (whose `bi`, negated, is the lower bound).
+    upper: Vec<usize>,
+    lower: Vec<usize>,
+    /// Multipliers in the caller's rows (`me + mi`).
+    lam_out: Vec<f64>,
+    partner: Vec<usize>,
+    no_pairing: bool,
+    /// Whether `upper` / `lower` were built with pairing on.
+    paired_mode: bool,
     me: usize,
     mi: usize,
     matrices_fixed: bool,
@@ -161,6 +229,22 @@ impl DenseQp {
         self.stage_shift
     }
 
+    /// Merge inequality rows that are exact negations of each other
+    /// (`a x ≤ u` and `−a x ≤ −l`, e.g. a box written as two one-sided
+    /// rows) into one two-sided row `l ≤ a x ≤ u` of the solver: fewer rows
+    /// to factor, normalise and scan. On by default; not applied while a
+    /// stage shift is set. Takes effect when the matrices next change.
+    /// Pairs are searched on the first problem (and after a dimension
+    /// change) and checked whenever `Ai` changes; when one no longer holds,
+    /// all pairs are searched again and the solver restarts cold. Rows that
+    /// become negations of each other later are not merged.
+    pub fn set_pair_rows(&mut self, on: bool) {
+        self.no_pairing = !on;
+    }
+    pub fn pair_rows(&self) -> bool {
+        !self.no_pairing
+    }
+
     /// Forget the problem (the next solve starts cold). Settings, the fixed
     /// matrices promise and the stage layout are kept.
     pub fn clear(&mut self) {
@@ -169,6 +253,7 @@ impl DenseQp {
             solver: Daqp::new(settings),
             matrices_fixed: self.matrices_fixed,
             stage_shift: self.stage_shift,
+            no_pairing: self.no_pairing,
             ..Default::default()
         };
     }
@@ -182,7 +267,6 @@ impl DenseQp {
         let n = p.n;
         let me = p.be.len();
         let mi = p.bi.len();
-        let m = me + mi;
         assert_eq!(p.h.len(), n * n, "h: must be n x n");
         assert_eq!(p.c.len(), n, "c: length must be n");
         assert_eq!(p.ae.len(), me * n, "ae/be: row counts must match");
@@ -192,47 +276,95 @@ impl DenseQp {
         }
         let t0 = Instant::now();
         let fixed = self.matrices_fixed;
-        let reused = self.solver.is_ready()
+        let dims_same = self.solver.is_ready()
             && self.solver.n() == n
-            && self.solver.m() == m
             && self.me == me
-            && self.mi == mi;
+            && self.mi == mi
+            && self.upper.len() + me == self.solver.m();
+        // The matrices are compared in the caller's (column-major) layout;
+        // only a changed one is copied into the row-major A = [Ae; Ai].
+        // With the promise that they are fixed, they are not looked at again.
+        let skip_compare = fixed && dims_same;
+        let ae_changed = !dims_same || (!skip_compare && !same_bits(&self.ae_cm, p.ae));
+        let ai_changed = !dims_same || (!skip_compare && !same_bits(&self.ai_cm, p.ai));
+        if ae_changed {
+            self.ae_cm.clear();
+            self.ae_cm.extend_from_slice(p.ae);
+        }
+        // Inequality rows that are negations of each other become one
+        // two-sided row of the solver (fewer rows to factor and scan). The
+        // pairing is checked when Ai changes and searched again only when a
+        // pair broke; a new pairing restarts the solver cold.
+        let pairing = !self.no_pairing && self.stage_shift.is_none();
+        let mut structure_changed = !dims_same;
+        if ai_changed {
+            self.ai_cm.clear();
+            self.ai_cm.extend_from_slice(p.ai);
+            let still_valid = dims_same
+                && pairing == self.paired_mode
+                && self
+                    .upper
+                    .iter()
+                    .zip(&self.lower)
+                    .all(|(&u, &l)| l == NONE || rows_negated(p.ai, mi, n, u, l));
+            if !still_valid {
+                let mut partner = std::mem::take(&mut self.partner);
+                if pairing {
+                    find_pairs(p.ai, mi, n, &mut partner);
+                } else {
+                    partner.clear();
+                    partner.resize(mi, NONE);
+                }
+                let (old_u, old_l) = (self.upper.clone(), self.lower.clone());
+                self.upper.clear();
+                self.lower.clear();
+                for (k, &j) in partner.iter().enumerate() {
+                    if j == NONE || k < j {
+                        self.upper.push(k);
+                        self.lower.push(j);
+                    }
+                }
+                structure_changed |= old_u != self.upper || old_l != self.lower;
+                self.paired_mode = pairing;
+                self.partner = partner;
+            }
+        }
+        let m = me + self.upper.len();
+        let reused = dims_same && !structure_changed;
         if !reused {
             self.me = me;
             self.mi = mi;
             self.a.clear();
             self.a.resize(m * n, 0.0);
             self.bu.resize(m, 0.0);
-            self.bl.clear();
-            self.bl.resize(m, MINUS_INF);
+            self.bl.resize(m, 0.0);
             self.lam.resize(m, 0.0);
+            self.lam_out.resize(me + mi, 0.0);
             self.f.resize(n, 0.0);
         }
-        // The matrices are compared in the caller's (column-major) layout;
-        // only a changed one is copied into the row-major A = [Ae; Ai].
-        // With the promise that they are fixed, they are not looked at again.
-        let skip_compare = fixed && reused;
-        let mut a_changed = !reused;
-        if !skip_compare {
-            for (src, cm, row0) in [(p.ae, &mut self.ae_cm, 0), (p.ai, &mut self.ai_cm, me)] {
-                if reused && same_bits(cm, src) {
-                    continue;
+        let a_changed = !reused || ae_changed || ai_changed;
+        if !reused || ae_changed {
+            for j in 0..n {
+                let col = &self.ae_cm[j * me..(j + 1) * me];
+                for (i, v) in col.iter().enumerate() {
+                    self.a[i * n + j] = *v;
                 }
-                a_changed = true;
-                cm.clear();
-                cm.extend_from_slice(src);
-                let rows = src.len() / n.max(1);
-                for j in 0..n {
-                    let col = &cm[j * rows..(j + 1) * rows];
-                    for (i, v) in col.iter().enumerate() {
-                        self.a[(row0 + i) * n + j] = *v;
-                    }
+            }
+        }
+        if !reused || ai_changed {
+            for j in 0..n {
+                let col = &self.ai_cm[j * mi..(j + 1) * mi];
+                for (r, &src) in self.upper.iter().enumerate() {
+                    self.a[(me + r) * n + j] = col[src];
                 }
             }
         }
         self.bu[..me].copy_from_slice(p.be);
         self.bl[..me].copy_from_slice(p.be);
-        self.bu[me..].copy_from_slice(p.bi);
+        for (r, (&u, &l)) in self.upper.iter().zip(&self.lower).enumerate() {
+            self.bu[me + r] = p.bi[u];
+            self.bl[me + r] = if l == NONE { MINUS_INF } else { -p.bi[l] };
+        }
         let h_changed = !skip_compare && (!reused || !same_bits(&self.h, p.h));
         if h_changed {
             self.h.clear();
@@ -286,6 +418,18 @@ impl DenseQp {
         let solve_ns = t2.elapsed().as_nanos() as u64;
         if exit.is_solved() {
             st.multipliers(&mut self.lam);
+            // Back to the caller's rows: a two-sided row's negative
+            // multiplier belongs to its negated (lower) row.
+            self.lam_out[..me].copy_from_slice(&self.lam[..me]);
+            self.lam_out[me..].fill(0.0);
+            for (r, (&u, &l)) in self.upper.iter().zip(&self.lower).enumerate() {
+                let v = self.lam[me + r];
+                if v < 0.0 && l != NONE {
+                    self.lam_out[me + l] = -v;
+                } else {
+                    self.lam_out[me + u] = v;
+                }
+            }
         }
         self.timing = Timing {
             conversion_ns,
@@ -303,11 +447,11 @@ impl DenseQp {
     }
     /// Multipliers of the equality rows of the latest solved problem.
     pub fn lambda_eq(&self) -> &[f64] {
-        &self.lam[..self.me]
+        &self.lam_out[..self.me]
     }
     /// Multipliers (≥ 0) of the inequality rows of the latest solved problem.
     pub fn lambda_iq(&self) -> &[f64] {
-        &self.lam[self.me..self.me + self.mi]
+        &self.lam_out[self.me..self.me + self.mi]
     }
     pub fn stats(&self) -> Stats {
         self.solver.stats()
