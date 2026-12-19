@@ -416,3 +416,64 @@ fn small_and_padded_problems_agree() {
         }
     }
 }
+
+/// Box-shaped inequalities written as two one-sided rows (`G x ≤ u`,
+/// `−G x ≤ −l`) are merged into two-sided rows: same solutions and
+/// multipliers (in the caller's rows) as without merging, hot starts kept
+/// while the pairing holds, and a broken pair is handled.
+#[test]
+fn negated_row_pairs_are_merged() {
+    let mut rng = Lcg(11);
+    let (n, me, k) = (7, 2, 5);
+    let mut paired = DenseQp::default();
+    let mut plain = DenseQp::default();
+    plain.set_pair_rows(false);
+    assert!(paired.pair_rows() && !plain.pair_rows());
+    for t in 0..12 {
+        let mut p = random_qp(&mut rng, n, me, 0);
+        // Ai = [G; R; -G] with tight boxes so both sides become active
+        let mi = 3 * k;
+        let g: Vec<f64> = (0..k * n).map(|_| rng.next()).collect();
+        let r: Vec<f64> = (0..k * n).map(|_| rng.next()).collect();
+        let mut ai = vec![0.0; mi * n];
+        for j in 0..n {
+            for i in 0..k {
+                ai[j * mi + i] = g[j * k + i];
+                ai[j * mi + k + i] = r[j * k + i];
+                ai[j * mi + 2 * k + i] = -g[j * k + i];
+            }
+        }
+        // Tick 8 breaks one pair (the row is no longer an exact negation).
+        if t == 8 {
+            ai[3 * mi + 2 * k + 1] += 0.25;
+        }
+        p.c.iter_mut().for_each(|c| *c *= 20.0);
+        p.ai = ai;
+        p.bi = (0..mi).map(|_| 0.05 + 0.1 * rng.next().abs()).collect();
+        // A narrow two-sided row: l = 0.01 below u
+        p.bi[2 * k] = -(p.bi[0] - 0.01);
+        assert_eq!(paired.solve(&p.view()), Exit::Optimal, "tick {t}");
+        assert_eq!(plain.solve(&p.view()), Exit::Optimal, "tick {t}");
+        assert_kkt(&p, &paired, "paired");
+        assert_kkt(&p, &plain, "plain");
+        for (a, b) in paired.x().iter().zip(plain.x()) {
+            assert!((a - b).abs() < 1e-7, "tick {t}: x");
+        }
+        for (a, b) in paired.lambda_iq().iter().zip(plain.lambda_iq()) {
+            assert!((a - b).abs() < 1e-6, "tick {t}: multipliers {a} {b}");
+        }
+        // From tick 8 on the broken pair stays split (pairs are searched
+        // again only when an existing pair breaks).
+        assert_eq!(
+            paired.solver().m(),
+            me + if t >= 8 { 2 * k + 1 } else { 2 * k },
+            "tick {t}"
+        );
+        // The pairing changes at tick 8 (cold start), else hot starts.
+        assert_eq!(paired.warm_started(), t > 0 && t != 8, "tick {t}");
+        // Some rows are active at their lower side
+        if t == 0 {
+            assert!(paired.lambda_iq()[2 * k..].iter().any(|&l| l > 1e-9));
+        }
+    }
+}
