@@ -343,3 +343,76 @@ fn singular_hessian() {
     };
     assert_eq!(DenseQp::default().solve(&free.view()), Exit::Unbounded);
 }
+
+/// Up to 16 variables the factors are formed by a dense path, above by the
+/// sparse-extent path. The same problem padded with free decoupled
+/// variables (n = 12 → 20) must give the same solution through both,
+/// over a sequence of matrix updates, with bound-like single-nonzero rows,
+/// general rows and a singular H (proximal iterations).
+#[test]
+fn small_and_padded_problems_agree() {
+    let mut rng = Lcg(23);
+    let (n, np, mg) = (12, 20, 10);
+    let m = n + mg;
+    for singular in [false, true] {
+        let mut small = Daqp::new(Settings::default());
+        let mut big = Daqp::new(Settings::default());
+        for tick in 0..8 {
+            let g: Vec<f64> = (0..n * n).map(|_| rng.next()).collect();
+            let rank = if singular { n - 3 } else { n };
+            let mut h = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    h[i * n + j] = (0..rank).map(|k| g[k * n + i] * g[k * n + j]).sum::<f64>()
+                        + if i == j && !singular { 0.3 } else { 0.0 };
+                }
+            }
+            let f: Vec<f64> = (0..n).map(|_| rng.next()).collect();
+            // rows 0..n: bounds (scaled), then general rows
+            let mut a = vec![0.0; m * n];
+            for i in 0..n {
+                a[i * n + i] = 1.0 + rng.next().abs();
+            }
+            for v in a[n * n..].iter_mut() {
+                *v = rng.next();
+            }
+            let bu: Vec<f64> = (0..m).map(|_| 0.2 + rng.next().abs()).collect();
+            let bl: Vec<f64> = bu.iter().map(|b| -b).collect();
+            // Padded: extra variables with H = I, f = 0, no constraints
+            let mut hp = vec![0.0; np * np];
+            for i in 0..np {
+                for j in 0..np {
+                    hp[i * np + j] = if i < n && j < n {
+                        h[i * n + j]
+                    } else if i == j {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            let mut fp = f.clone();
+            fp.resize(np, 0.0);
+            let mut ap = vec![0.0; m * np];
+            for r in 0..m {
+                ap[r * np..r * np + n].copy_from_slice(&a[r * n..(r + 1) * n]);
+            }
+            if tick == 0 {
+                small.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+                big.setup(np, m, &hp, &fp, &ap, &bu, &bl).unwrap();
+            } else {
+                small.update_matrices(&h, &a).unwrap();
+                small.update_vectors(&f, &bu, &bl).unwrap();
+                big.update_matrices(&hp, &ap).unwrap();
+                big.update_vectors(&fp, &bu, &bl).unwrap();
+            }
+            assert!(small.solve().is_solved());
+            assert!(big.solve().is_solved());
+            assert_eq!(small.prox_eps() > 0.0, singular);
+            for (x, y) in small.x().iter().zip(big.x()) {
+                assert!((x - y).abs() < 1e-6, "tick {tick}: {x} vs {y}");
+            }
+            assert!(big.x()[n..].iter().all(|x| x.abs() < 1e-9));
+        }
+    }
+}
