@@ -65,7 +65,7 @@ fn arsum(x: usize) -> usize {
 }
 
 #[inline(always)]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
@@ -85,7 +85,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 /// `y ← y − a·x`
 #[inline(always)]
-fn axmy(y: &mut [f64], a: f64, x: &[f64]) {
+pub(crate) fn axmy(y: &mut [f64], a: f64, x: &[f64]) {
     for (yi, xi) in y.iter_mut().zip(x) {
         *yi -= a * xi;
     }
@@ -103,7 +103,7 @@ fn solve_lt(l: &[f64], x: &mut [f64], n: usize) {
 
 /// `out ← M x` for the row-major `M` with rows of length `n` (four rows at
 /// a time, to reuse `x`).
-fn mat_vec(mm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
+pub(crate) fn mat_vec(mm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
     if n == 0 {
         out.fill(0.0);
         return;
