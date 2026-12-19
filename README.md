@@ -14,7 +14,7 @@ other crates (e.g. an MPC) can use the same solver.
 |---|---|---|
 | `daqp` | `Daqp`: Rust port of the dense core of [DAQP](https://github.com/darnstrom/daqp) v0.12.1 (dual active set, recursive LDLᵀ updates), plus block exchanges, cached `M Mᵀ` columns, reuse of unchanged rows on matrix updates, proximal iterations for a singular `H`, soft constraints (`set_soft`: a quadratic slack penalty without slack variables), `set_working_set` | `min ½xᵀHx + fᵀx  s.t.  bl ≤ Ax ≤ bu` (row-major) |
 | `dense` | `DenseQp`: hot-starting workspace for a sequence of QPs. Bitwise change detection of the matrices, `set_matrices_fixed` (skip the comparison, precompute all of `M Mᵀ`), `set_stage_shift` (MPC warm start: move the working set one stage forward), merging of inequality rows that are negations of each other (a box written as two one-sided rows) into one two-sided solver row (`set_pair_rows`, on by default) | `min ½xᵀHx + cᵀx  s.t.  Ae x = be, Ai x ≤ bi` (column-major, nalgebra's layout) |
-| `elastiqp` | `ElastiQp`: Rust port of the dual active-set backend of [ElastiQP](https://github.com/StanfordASL/elastiqp) v0.2.1 (Morton et al. 2026; built on DAQP): hard equalities, ℓ1-elastic inequalities (a solution always exists: the least-violating point when the inequalities conflict), Ruiz scaling, kept factorization with partial row updates, proximal iterations for a singular `H`, warm starts. Same iterations as the C++ original | `min ½xᵀHx + cᵀx + wᵀt  s.t.  Ae x = be, Ai x − t ≤ bi, t ≥ 0` (column-major; `w = ∞`: hard row) |
+| `elastiqp` | `ElastiQp`: Rust port of the dual active-set backend of [ElastiQP](https://github.com/StanfordASL/elastiqp) v0.2.1 (Morton et al. 2026; built on DAQP): hard equalities, ℓ1-elastic inequalities (a solution always exists: the least-violating point when the inequalities conflict), Ruiz scaling, kept factorization with partial row updates, proximal iterations for a singular `H`, warm starts; a box given as two negated rows shares one row of `M` (computed once, negated for the other). Same iterations as the C++ original | `min ½xᵀHx + cᵀx + wᵀt  s.t.  Ae x = be, Ai x − t ≤ bi, t ≥ 0` (column-major; `w = ∞`: hard row) |
 | `ocp` | `DaqpOcp`: the same solver on an optimal control problem (uncondensed MPC), turned into DAQP's least-distance problem by a Riccati recursion; `M` kept while the matrices stay, auto stage shift | stages `x_{k+1} = A x_k + B u_k + b`, quadratic cost, `lower ≤ C x + D u ≤ upper` |
 
 ## Example
@@ -60,7 +60,8 @@ misa-wbc's `examples/solver_bench.rs`. In short (warm medians): Go2-scale
 WBC with fixed matrices ~3 µs vs ~16 µs for C DAQP; condensed LIP-ZMP MPC
 N=64 ~110 µs vs ~760 µs; uncondensed MPC (`ocp`) 2–3× faster than DAQP's C
 multistage solver. `ElastiQp` matches or beats the C++ ElastiQP: WBC with
-fixed matrices 7.5 µs vs 14.5 µs warm, cold solves within ~10%.
+fixed matrices 7.5 µs vs 14.5 µs warm, cold solves within ~10%; condensed
+MPC N=64 501 µs vs 708 µs warm.
 
 ## License
 
