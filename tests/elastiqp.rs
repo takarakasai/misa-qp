@@ -259,3 +259,100 @@ fn hard_rows_and_dependent_equalities() {
     assert_eq!(st, Status::Infeasible);
     assert!(el.eq_infeasibility() > 0.1);
 }
+
+/// Boxes given as negated row pairs (`a x ≤ u`, `−a x ≤ −l`) share their
+/// rows of `M`; the result must not depend on it: a warm sequence where a
+/// pair breaks (one row changes alone) and later forms again matches a
+/// fresh solve with the rows shuffled apart, and the elastic KKT holds.
+#[test]
+fn negated_row_pairs_match_unpaired_solves() {
+    let mut rng = Lcg(0xb0c5);
+    for trial in 0..20 {
+        let (n, me, nb) = (3 + trial % 6, trial % 2, 2 + trial % 5);
+        let base = random_qp(&mut rng, n, n, me, nb, 0.0);
+        let mi = 2 * nb + 1;
+        let pen: Vec<f64> = (0..mi)
+            .map(|i| if i % 4 == 3 { f64::INFINITY } else { 1e2 })
+            .collect();
+        let mut warm = ElastiQp::new(Settings::default());
+        for tick in 0..12 {
+            let s = 1.0 + 0.1 * tick as f64;
+            let mut qp = Qp {
+                n,
+                h: base.h.clone(),
+                c: base.c.iter().map(|c| c * s).collect(),
+                ae: base.ae.clone(),
+                be: base.be.clone(),
+                ai: vec![0.0; mi * n],
+                bi: vec![0.0; mi],
+            };
+            for k in 0..nb {
+                for col in 0..n {
+                    let v = base.ai[k + col * nb];
+                    qp.ai[2 * k + col * mi] = v;
+                    qp.ai[2 * k + 1 + col * mi] = -v;
+                }
+                // Infeasible boxes on some ticks (l > u): elastic rows.
+                let width = if tick % 5 == 4 { -0.2 } else { 0.4 };
+                qp.bi[2 * k] = 0.1 * rng.next() + width;
+                qp.bi[2 * k + 1] = -(0.1 * rng.next() - width);
+            }
+            // Ticks 4..8: the first pair is broken (its lower row tilted).
+            if (4..8).contains(&tick) {
+                qp.ai[1] += 0.05;
+            }
+            // One general row.
+            for col in 0..n {
+                qp.ai[2 * nb + col * mi] = 0.5 * base.ai[col * nb];
+            }
+            qp.bi[2 * nb] = 1.0;
+            let a = warm.solve_problem(&qp.problem(), &pen).clone();
+            // Reference: rows reversed (the other row of each pair leads),
+            // fresh setup.
+            let perm: Vec<usize> = (0..mi).rev().collect();
+            let mut rq = Qp {
+                n,
+                h: qp.h.clone(),
+                c: qp.c.clone(),
+                ae: qp.ae.clone(),
+                be: qp.be.clone(),
+                ai: vec![0.0; mi * n],
+                bi: vec![0.0; mi],
+            };
+            for (r, &i) in perm.iter().enumerate() {
+                rq.bi[r] = qp.bi[i];
+                for col in 0..n {
+                    rq.ai[r + col * mi] = qp.ai[i + col * mi];
+                }
+            }
+            let rpen: Vec<f64> = perm.iter().map(|&i| pen[i]).collect();
+            let mut fresh = ElastiQp::new(Settings::default());
+            let b = fresh.solve_problem(&rq.problem(), &rpen).clone();
+            assert_eq!(a.status, b.status, "trial {trial} tick {tick}");
+            for k in 0..n {
+                assert!(
+                    (a.x[k] - b.x[k]).abs() < 1e-7 * (1.0 + a.x[k].abs()),
+                    "trial {trial} tick {tick}: x {:?} vs {:?}",
+                    a.x,
+                    b.x
+                );
+            }
+            let e = kkt_error(&qp, &pen, &a.x, &a.y, &a.z);
+            assert!(e < 1e-6, "trial {trial} tick {tick}: kkt {e:e}");
+            // Feasible ticks: DAQP with its own row pairing off.
+            if a.t.iter().all(|&t| t < 1e-9) {
+                let mut d = DenseQp::default();
+                d.set_pair_rows(false);
+                assert_eq!(d.solve(&qp.problem()), Exit::Optimal);
+                for k in 0..n {
+                    assert!(
+                        (a.x[k] - d.x()[k]).abs() < 1e-6,
+                        "trial {trial} tick {tick}: x {:?} vs DAQP {:?}",
+                        a.x,
+                        d.x()
+                    );
+                }
+            }
+        }
+    }
+}

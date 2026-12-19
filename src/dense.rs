@@ -34,18 +34,28 @@ fn rows_negated(ai: &[f64], mi: usize, n: usize, i: usize, j: usize) -> bool {
 /// `−a x ≤ l'`): `partner[i] = j` and `partner[j] = i`, `NONE` if unpaired.
 /// Zero rows stay unpaired.
 fn find_pairs(ai: &[f64], mi: usize, n: usize, partner: &mut Vec<usize>) {
+    find_pairs_by(mi, n, |i, c| ai[c * mi + i], partner);
+}
+
+/// [`find_pairs`] for rows given by `get(row, column)`.
+pub(crate) fn find_pairs_by(
+    mi: usize,
+    n: usize,
+    get: impl Fn(usize, usize) -> f64,
+    partner: &mut Vec<usize>,
+) {
     partner.clear();
     partner.resize(mi, NONE);
     // Sign-normalised hash of each row: a row and its negation collide.
     let mut keys: Vec<(u64, bool, usize)> = Vec::with_capacity(mi);
     for i in 0..mi {
-        let Some(c0) = (0..n).find(|&c| ai[c * mi + i] != 0.0) else {
+        let Some(c0) = (0..n).find(|&c| get(i, c) != 0.0) else {
             continue;
         };
-        let pos = ai[c0 * mi + i] > 0.0;
+        let pos = get(i, c0) > 0.0;
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for c in c0..n {
-            let v = ai[c * mi + i];
+            let v = get(i, c);
             let v = if v == 0.0 {
                 0.0
             } else if pos {
@@ -69,7 +79,7 @@ fn find_pairs(ai: &[f64], mi: usize, n: usize, partner: &mut Vec<usize>) {
         let (neg, pos) = keys[s..e].split_at(split - s);
         for &(_, _, i) in neg {
             for &(_, _, j) in pos {
-                if partner[j] == NONE && rows_negated(ai, mi, n, i, j) {
+                if partner[j] == NONE && (0..n).all(|c| get(i, c) == -get(j, c)) {
                     partner[i] = j;
                     partner[j] = i;
                     break;

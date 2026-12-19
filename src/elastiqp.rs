@@ -42,9 +42,10 @@
 )]
 
 use crate::daqp::{axmy, dot, mat_vec, same_bits};
-use crate::dense::DenseProblem;
+use crate::dense::{DenseProblem, find_pairs_by};
 
 const INF: f64 = f64::INFINITY;
+const NONE: usize = usize::MAX;
 
 /// Solver settings (the defaults of ElastiQP v0.2.1).
 #[derive(Clone, Debug)]
@@ -228,14 +229,6 @@ fn ruiz_factors(f: &mut [f64]) -> f64 {
     dev
 }
 
-fn ruiz_drift(f: &[f64], mut worst: f64) -> f64 {
-    for v in f {
-        let r = v * v;
-        worst = worst.max(r.max(1.0 / r));
-    }
-    worst
-}
-
 /// `max |v_i|` (0 for an empty slice), four lanes at a time.
 fn max_abs(v: &[f64]) -> f64 {
     let mut m = [0.0f64; 4];
@@ -264,6 +257,46 @@ fn fold_max_abs(f: &mut [f64], col: &[f64]) {
         let a = a.abs();
         if a > *f {
             *f = a;
+        }
+    }
+}
+
+/// `out ← M x` for the row-major `M` (rows of length `n`) whose row `j`
+/// with `mirror[j] = i` is the exact negation of row `i < j`: only the rows
+/// in `prim` are multiplied (four at a time), the mirrored ones negated.
+fn mat_vec_mirrored(
+    mm: &[f64],
+    n: usize,
+    x: &[f64],
+    out: &mut [f64],
+    prim: &[usize],
+    mirror: &[usize],
+) {
+    let x = &x[..n];
+    let mut blocks = prim.chunks_exact(4);
+    for b in &mut blocks {
+        let m0 = &mm[b[0] * n..][..n];
+        let m1 = &mm[b[1] * n..][..n];
+        let m2 = &mm[b[2] * n..][..n];
+        let m3 = &mm[b[3] * n..][..n];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        for ((((&xk, a0), a1), a2), a3) in x.iter().zip(m0).zip(m1).zip(m2).zip(m3) {
+            s0 += a0 * xk;
+            s1 += a1 * xk;
+            s2 += a2 * xk;
+            s3 += a3 * xk;
+        }
+        out[b[0]] = s0;
+        out[b[1]] = s1;
+        out[b[2]] = s2;
+        out[b[3]] = s3;
+    }
+    for &i in blocks.remainder() {
+        out[i] = dot(&mm[i * n..(i + 1) * n], x);
+    }
+    for (j, &i) in mirror.iter().enumerate() {
+        if i != NONE {
+            out[j] = -out[i];
         }
     }
 }
@@ -413,6 +446,15 @@ pub struct ElastiQp {
     rescaled: bool,
     res: Vec<f64>,
     w_hx: Vec<f64>,
+    // Inequality rows that are exact negations of each other (a box
+    // `l ≤ a x ≤ u` given as two rows): `partner[i] = j`, `partner[j] = i`.
+    // `mirror[j] = i` (i < j) while their scaled rows also agree, so that
+    // `M_j = −M_i` is copied instead of solved and products with `M` (and
+    // `Cᵀ`) are formed for the rows in `prim` only.
+    partner: Vec<usize>,
+    mirror: Vec<usize>,
+    prim: Vec<usize>,
+    rnrm: Vec<f64>,
     sol: Solution,
 }
 
@@ -462,6 +504,8 @@ impl ElastiQp {
         copy_into(&mut self.penalty, penalty);
         refill(&mut self.dx, n, 1.0);
         refill(&mut self.dr, mp, 1.0);
+        refill(&mut self.rnrm, mp, 1.0);
+        self.find_pairs();
         self.cscale = 1.0;
         self.scaled_valid = false;
         self.eq_infeas = 0.0;
@@ -909,7 +953,20 @@ impl ElastiQp {
             }
         }
         self.changed.clear();
-        self.changed.extend(0..self.mp);
+        self.changed.extend_from_slice(&self.prim);
+        self.solve_m_rows();
+        for i in 0..self.mp {
+            self.normalize_row(i);
+        }
+        self.rows_updated = self.mp;
+        self.refactored = true;
+        self.rhs_dirty = true;
+        true
+    }
+
+    /// Rows `changed` of `M` (unnormalised) from the scaled constraints.
+    fn solve_m_rows(&mut self) {
+        let n = self.n;
         chol_solve_l_cols(
             &self.chol,
             n,
@@ -918,13 +975,6 @@ impl ElastiQp {
             &self.changed,
             &mut self.tbuf,
         );
-        for i in 0..self.mp {
-            self.normalize_row(i);
-        }
-        self.rows_updated = self.mp;
-        self.refactored = true;
-        self.rhs_dirty = true;
-        true
     }
 
     /// Upper estimate of the smallest eigenvalue of the factored matrix.
@@ -946,10 +996,26 @@ impl ElastiQp {
         est
     }
 
+    /// Normalises row `i` of `M` (a mirrored row: copies its partner's,
+    /// which must be done already).
     fn normalize_row(&mut self, i: usize) {
         let n = self.n;
+        let src = self.mirror[i];
+        if src != NONE {
+            let (head, tail) = self.mt.split_at_mut(i * n);
+            for (d, s) in tail[..n].iter_mut().zip(&head[src * n..(src + 1) * n]) {
+                *d = -*s;
+            }
+            self.scale[i] = self.scale[src];
+            let nrm = self.rnrm[src];
+            self.rnrm[i] = nrm;
+            let w = self.ws[i - self.m];
+            self.hi[i] = if w.is_finite() { w * nrm } else { INF };
+            return;
+        }
         let col = &mut self.mt[i * n..(i + 1) * n];
         let nrm = dot(col, col).sqrt();
+        self.rnrm[i] = nrm;
         self.scale[i] = if nrm > 1e-300 { 1.0 / nrm } else { 1.0 };
         let s = self.scale[i];
         for v in col.iter_mut() {
@@ -967,22 +1033,57 @@ impl ElastiQp {
     fn set_rows(&mut self, r: &[f64], rows: usize, offset: usize) {
         let n = self.n;
         assert_eq!(r.len(), rows * n);
-        for i in 0..rows {
-            let col = &mut self.ct[(offset + i) * n..(offset + i + 1) * n];
-            let mut same = true;
-            for k in 0..n {
-                if col[k] != r[i + k * rows] {
-                    same = false;
-                    break;
-                }
+        // Column by column (contiguous in `r`): copy every entry, flag the
+        // rows where one differed.
+        let dirty = &mut self.col_dirty[offset..offset + rows];
+        for (k, rk) in r.chunks_exact(rows.max(1)).enumerate().take(n) {
+            for (i, (&v, d)) in rk.iter().zip(dirty.iter_mut()).enumerate() {
+                let c = &mut self.ct[(offset + i) * n + k];
+                *d |= *c != v;
+                *c = v;
             }
-            if same {
-                continue;
+        }
+        // A changed row may have broken its pair: search again then.
+        let (m, mp) = (self.m, self.mp);
+        let broken = (m..mp).any(|j| {
+            let i = self.partner[j];
+            i != NONE
+                && self.col_dirty[j]
+                && (0..n).any(|k| self.ct[i * n + k] != -self.ct[j * n + k])
+        });
+        if broken {
+            self.find_pairs();
+        }
+    }
+
+    /// Pairs of negated inequality rows of `ct`, then [`Self::refresh_mirrors`].
+    fn find_pairs(&mut self) {
+        let (n, m, mp) = (self.n, self.m, self.mp);
+        let mut pairs = Vec::new();
+        let ct = &self.ct;
+        find_pairs_by(mp - m, n, |i, c| ct[(m + i) * n + c], &mut pairs);
+        refill(&mut self.partner, mp, NONE);
+        for (i, &j) in pairs.iter().enumerate() {
+            if j != NONE {
+                self.partner[m + i] = m + j;
             }
-            for k in 0..n {
-                col[k] = r[i + k * rows];
+        }
+        self.refresh_mirrors();
+    }
+
+    /// `mirror` / `prim` from the pairs whose row scalings agree (then the
+    /// scaled rows, and their rows of `M`, are exact negations).
+    fn refresh_mirrors(&mut self) {
+        let mp = self.mp;
+        refill(&mut self.mirror, mp, NONE);
+        self.prim.clear();
+        for j in 0..mp {
+            let i = self.partner.get(j).copied().unwrap_or(NONE);
+            if i != NONE && i < j && self.dr[i].to_bits() == self.dr[j].to_bits() {
+                self.mirror[j] = i;
+            } else {
+                self.prim.push(j);
             }
-            self.col_dirty[offset + i] = true;
         }
     }
 
@@ -999,27 +1100,25 @@ impl ElastiQp {
             }
         }
         if self.settings.ruiz && self.settings.ruiz_refresh_ratio > 0.0 {
-            self.scaling_pass();
-            self.drift = ruiz_drift(&self.fr, ruiz_drift(&self.fx, 1.0));
+            self.drift = self.drift_pass();
             if self.drift > self.settings.ruiz_refresh_ratio {
                 return false;
             }
         }
         self.changed.clear();
         for i in 0..self.mp {
-            if self.col_dirty[i] {
+            if self.col_dirty[i] && self.mirror[i] == NONE {
                 self.changed.push(i);
             }
         }
         let mut sat_changed = false;
-        chol_solve_l_cols(
-            &self.chol,
-            n,
-            &self.cts,
-            &mut self.mt,
-            &self.changed,
-            &mut self.tbuf,
-        );
+        self.solve_m_rows();
+        // Mirrored rows last (their partner, a smaller row, is done).
+        for i in 0..self.mp {
+            if self.col_dirty[i] && self.mirror[i] != NONE {
+                self.changed.push(i);
+            }
+        }
         for j in 0..self.changed.len() {
             let i = self.changed[j];
             self.normalize_row(i);
@@ -1049,7 +1148,7 @@ impl ElastiQp {
             axmy(&mut self.v, self.eps, &self.xc);
         }
         chol_solve_l(&self.chol, n, &mut self.v);
-        mat_vec(&self.mt, n, &self.v, &mut self.d);
+        mat_vec_mirrored(&self.mt, n, &self.v, &mut self.d, &self.prim, &self.mirror);
         for i in 0..self.mp {
             self.d[i] += self.scale[i] * self.rhss[i];
         }
@@ -1064,12 +1163,45 @@ impl ElastiQp {
         for k in 0..n {
             self.fx[k] = max_abs(&self.hs[k * n..(k + 1) * n]);
         }
+        // A mirrored row has its partner's magnitudes.
         for j in 0..self.mp {
+            let src = self.mirror[j];
+            if src != NONE {
+                self.fr[j] = self.fr[src];
+                continue;
+            }
             let col = &self.cts[j * n..(j + 1) * n];
             fold_max_abs(&mut self.fx, col);
             self.fr[j] = max_abs(col);
         }
         ruiz_factors(&mut self.fx).max(ruiz_factors(&mut self.fr))
+    }
+
+    /// How far the scaled matrices are from equilibrated: the largest
+    /// `max(r, 1/r)` over the squared Ruiz factors `r` a [`Self::scaling_pass`]
+    /// would produce, without forming them (`r = 1 / limit(max |·|)`).
+    fn drift_pass(&mut self) -> f64 {
+        let n = self.n;
+        for k in 0..n {
+            self.fx[k] = max_abs(&self.hs[k * n..(k + 1) * n]);
+        }
+        let (mut lo, mut hi) = (1.0f64, 1.0f64);
+        for j in 0..self.mp {
+            if self.mirror[j] != NONE {
+                continue;
+            }
+            let col = &self.cts[j * n..(j + 1) * n];
+            fold_max_abs(&mut self.fx, col);
+            let l = ruiz_limit_scaling(max_abs(col));
+            lo = lo.min(l);
+            hi = hi.max(l);
+        }
+        for &v in &self.fx {
+            let l = ruiz_limit_scaling(v);
+            lo = lo.min(l);
+            hi = hi.max(l);
+        }
+        hi.max(1.0 / lo)
     }
 
     /// Applies the current scaling; re-equilibrates from the user frame
@@ -1081,8 +1213,7 @@ impl ElastiQp {
         }
         let mut refresh = !self.scaled_valid;
         if !refresh && self.settings.ruiz_refresh_ratio > 0.0 {
-            self.scaling_pass();
-            self.drift = ruiz_drift(&self.fr, ruiz_drift(&self.fx, 1.0));
+            self.drift = self.drift_pass();
             refresh = self.drift > self.settings.ruiz_refresh_ratio;
         }
         if refresh {
@@ -1093,6 +1224,7 @@ impl ElastiQp {
             self.dx.fill(1.0);
             self.dr.fill(1.0);
             self.cscale = 1.0;
+            self.refresh_mirrors();
             self.apply_matrix_scaling();
             for _ in 0..self.settings.ruiz_max_iter {
                 if self.scaling_pass() <= self.settings.ruiz_tol {
@@ -1591,7 +1723,14 @@ impl ElastiQp {
     }
 
     fn form_mu(&mut self) {
-        mat_vec(&self.mt, self.n, &self.u, &mut self.mu);
+        mat_vec_mirrored(
+            &self.mt,
+            self.n,
+            &self.u,
+            &mut self.mu,
+            &self.prim,
+            &self.mirror,
+        );
         for i in 0..self.mp {
             self.mu[i] -= self.d[i];
         }
@@ -1767,7 +1906,7 @@ impl ElastiQp {
             }
         }
         self.have_solution = st == Status::Solved;
-        mat_vec(&self.ct, n, &sol.x, &mut self.res);
+        mat_vec_mirrored(&self.ct, n, &sol.x, &mut self.res, &self.prim, &self.mirror);
         for i in 0..self.mp {
             self.res[i] -= self.rhs[i];
         }
