@@ -70,6 +70,12 @@ const REFINE_COND: f64 = 1e6;
 const DENSE_N: usize = 16;
 type Small = [[f64; DENSE_N]; DENSE_N];
 
+/// The square factor of the small dense path (set while `rinv_small`).
+#[inline(always)]
+fn su(u: &Option<Box<Small>>) -> &Small {
+    u.as_deref().expect("small dense factor")
+}
+
 /// Cholesky factor `R` of `sym(H) + eps I` (upper), then its inverse, in
 /// `u` (rows `0..n`, columns `i..n`); `rn2[i]` is the squared norm of row
 /// `i` of the inverse. Returns the smallest and largest pivot, or `None`
@@ -139,6 +145,36 @@ fn chol_inv_small(
     }
     Some((min_piv, max_piv))
 }
+
+/// Length of `row` up to its last nonzero.
+#[inline(always)]
+fn last_nonzero(row: &[f64]) -> usize {
+    match row.last() {
+        Some(&x) if x != 0.0 => row.len(),
+        _ => row.iter().rposition(|&x| x != 0.0).map_or(0, |p| p + 1),
+    }
+}
+
+/// Scale row `mr` of `M` (squared norm `nrm2`) to unit length, or mark it as
+/// a zero row; keeps the working-set marks of `sense` (a row that was zero
+/// starts afresh).
+#[inline(always)]
+fn normalize_m_row(mr: &mut [f64], sense: &mut u8, scaling: &mut f64, nrm2: f64, zero_tol: f64) {
+    let old = *sense;
+    let base = if old & ZERO_ROW != 0 { 0 } else { old };
+    if nrm2 < zero_tol {
+        *scaling = 1.0;
+        *sense = ZERO_ROW | IMMUTABLE;
+    } else {
+        let s = 1.0 / nrm2.sqrt();
+        *scaling = s;
+        for x in mr.iter_mut() {
+            *x *= s;
+        }
+        *sense = base;
+    }
+}
+
 const REFINE_GAIN: f64 = 1e3;
 
 #[inline(always)]
@@ -247,6 +283,51 @@ fn mat_vec_ext(mm: &[f64], n: usize, ext: &[usize], x: &[f64], out: &mut [f64]) 
     while i < m {
         let e = ext[i].min(xl);
         out[i] = dot(&mm[i * n..i * n + e], &x[..e]);
+        i += 1;
+    }
+}
+
+/// `du ← S bu + M v`, `dl ← S bl + M v` (as [`mat_vec_ext`], with the
+/// scaled bounds added as each product is formed).
+fn mat_vec_ext_d(
+    mm: &[f64],
+    n: usize,
+    ext: &[usize],
+    x: &[f64],
+    (bu, bl, sc): (&[f64], &[f64], &[f64]),
+    du: &mut [f64],
+    dl: &mut [f64],
+) {
+    let m = du.len();
+    let xl = x.len().min(n);
+    let mut i = 0;
+    while i + 4 <= m {
+        let e = ext[i..i + 4].iter().copied().max().unwrap_or(0).min(xl);
+        let base = i * n;
+        let m0 = &mm[base..base + e];
+        let m1 = &mm[base + n..base + n + e];
+        let m2 = &mm[base + 2 * n..base + 2 * n + e];
+        let m3 = &mm[base + 3 * n..base + 3 * n + e];
+        let x = &x[..e];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..e {
+            let xk = x[k];
+            s0 += m0[k] * xk;
+            s1 += m1[k] * xk;
+            s2 += m2[k] * xk;
+            s3 += m3[k] * xk;
+        }
+        for (r, s) in [s0, s1, s2, s3].into_iter().enumerate() {
+            du[i + r] = bu[i + r] * sc[i + r] + s;
+            dl[i + r] = bl[i + r] * sc[i + r] + s;
+        }
+        i += 4;
+    }
+    while i < m {
+        let e = ext[i].min(xl);
+        let s = dot(&mm[i * n..i * n + e], &x[..e]);
+        du[i] = bu[i] * sc[i] + s;
+        dl[i] = bl[i] * sc[i] + s;
         i += 1;
     }
 }
@@ -744,6 +825,15 @@ pub struct Daqp {
     // factor, columns of the nonzeros of each row of A (bit sets, `mw`
     // words per row) and whether the previous M is valid.
     rinv_prev: Vec<f64>,
+    /// Factor and inverse of the small dense path (kept to skip zeroing)
+    /// Factor, then inverse factor, of the small dense path (upper
+    /// triangle), allocated on first use.
+    small_u: Option<Box<Small>>,
+    /// The inverse factor is only in `small_u` (small dense path): the
+    /// packed `rinv` is out of date.
+    rinv_small: bool,
+    /// Rows of the small dense path formed by `m_rows_small`
+    gen_rows: Vec<usize>,
     a_nz: Vec<u64>,
     r_dirty: Vec<u64>,
     m_valid: bool,
@@ -786,6 +876,15 @@ impl Daqp {
             settings,
             sing_ind: NONE,
             ..Default::default()
+        }
+    }
+
+    /// A new workspace with `settings` that keeps the buffers of `old`
+    /// that are expensive to allocate (no problem data is kept).
+    pub(crate) fn recycle(settings: Settings, old: Daqp) -> Self {
+        Self {
+            small_u: old.small_u,
+            ..Self::new(settings)
         }
     }
 
@@ -1195,6 +1294,9 @@ impl Daqp {
         self.bu.resize(m, 0.0);
         self.bl.resize(m, 0.0);
         self.rinv.resize(arsum(n), 0.0);
+        self.rinv_small = false;
+        self.rinv_prev.reserve(arsum(n));
+        self.gen_rows.reserve(m);
         self.h_ident = false;
         self.m_valid = false;
         self.reuse_miss = 0;
@@ -1405,38 +1507,8 @@ impl Daqp {
         let ident = is_identity(h, n);
         let reuse = std::mem::replace(&mut self.m_valid, false);
         let detect = reuse && (self.reuse_miss < 2 || self.reuse_miss.is_multiple_of(16));
-        self.row_dirty.clear();
-        self.row_dirty.resize(m, true);
-        if detect {
-            self.a_nz.resize(m * mw, 0);
-            let stale = std::mem::replace(&mut self.nz_stale, false);
-            for row in 0..m {
-                let (new, old) = (
-                    &a[row * n..(row + 1) * n],
-                    &mut self.a[row * n..(row + 1) * n],
-                );
-                if same_bits(new, old) {
-                    self.row_dirty[row] = false;
-                    if !stale || ident {
-                        continue;
-                    }
-                } else {
-                    old.copy_from_slice(new);
-                    if ident {
-                        continue;
-                    }
-                }
-                let nz = &mut self.a_nz[row * mw..(row + 1) * mw];
-                nz.fill(0);
-                for (k, &v) in new.iter().enumerate() {
-                    nz[k / 64] |= u64::from(v != 0.0) << (k % 64);
-                }
-            }
-        } else {
-            self.a[..m * n].copy_from_slice(&a[..m * n]);
-            self.nz_stale = true;
-        }
         if ident {
+            self.load_a(a, detect, true);
             // The nonzero patterns were not updated
             self.nz_stale = true;
             self.update_m_identity(detect);
@@ -1454,12 +1526,19 @@ impl Daqp {
         let mut eps = 0.0;
         let mut tries = 0;
         let small = n <= DENSE_N;
-        let mut u: Small = [[0.0; DENSE_N]; DENSE_N];
         let mut rn2 = [0.0; DENSE_N];
         loop {
             if small {
                 let rel = if eps > 0.0 { zero_tol.sqrt() } else { zero_tol };
-                match chol_inv_small(h, n, eps, zero_tol, &mut u, &mut rn2) {
+                match chol_inv_small(
+                    h,
+                    n,
+                    eps,
+                    zero_tol,
+                    self.small_u
+                        .get_or_insert_with(|| Box::new([[0.0; DENSE_N]; DENSE_N])),
+                    &mut rn2,
+                ) {
                     Some((lo, hi)) if lo > rel * hi => break,
                     _ => {}
                 }
@@ -1536,9 +1615,10 @@ impl Daqp {
             self.phd.resize(n, 0.0);
         }
         let r = &mut self.rinv;
+        self.rinv_small = small;
         if small {
+            // The inverse stays in small_u (rows i..n of row i)
             for i in 0..n {
-                r[off(i) + i..off(i) + n].copy_from_slice(&u[i][i..n]);
                 self.rext[i] = n - 1;
             }
         } else {
@@ -1593,24 +1673,34 @@ impl Daqp {
         // Rows of the inverse factor that changed
         self.r_dirty.clear();
         self.r_dirty.resize(mw, 0);
-        if detect && self.rinv_prev.len() == r.len() {
+        // Rows of M can only be kept if some row of the inverse factor is
+        // unchanged: otherwise A is not even compared (a changing H, e.g.
+        // a whole-body QP, would pay for the comparison on every retry).
+        let mut detect_a = false;
+        if detect && self.rinv_prev.len() == arsum(n) {
             for k in 0..n {
                 let rng = off(k) + k..off(k) + n;
-                if !same_bits(&r[rng.clone()], &self.rinv_prev[rng]) {
+                let row = if small {
+                    &su(&self.small_u)[k][k..n]
+                } else {
+                    &self.rinv[rng.clone()]
+                };
+                if !same_bits(row, &self.rinv_prev[rng]) {
                     self.r_dirty[k / 64] |= 1 << (k % 64);
+                } else {
+                    detect_a = true;
                 }
             }
-        } else {
-            self.r_dirty.fill(u64::MAX);
         }
-        self.rinv_prev.clear();
-        self.rinv_prev.extend_from_slice(r);
+        self.load_a(a, detect_a, false);
+        let r = &self.rinv;
 
         // M = A Rinv, normalised; a row is kept if neither its row of A nor
         // a row of the inverse factor that it uses has changed.
         let mut kept = 0usize;
+        self.gen_rows.clear();
         for row in 0..m {
-            if detect
+            if detect_a
                 && !self.row_dirty[row]
                 && self.a_nz[row * mw..(row + 1) * mw]
                     .iter()
@@ -1629,14 +1719,36 @@ impl Daqp {
                     mr.fill(0.0);
                     0.0
                 } else if single {
-                    // A bound-like row: a scaled row of the inverse factor
+                    // A bound-like row: a scaled row of the inverse factor,
+                    // normalised in the same pass (its norm is known)
                     let ak = ar[first];
-                    mr[..first].fill(0.0);
-                    for (x, &v) in mr[first..].iter_mut().zip(&u[first][first..n]) {
-                        *x = ak * v;
+                    let nrm2 = ak * ak * rn2[first];
+                    let old = self.sense[row];
+                    if nrm2 < zero_tol {
+                        mr.fill(0.0);
+                        self.scaling[row] = 1.0;
+                        self.sense[row] = ZERO_ROW | IMMUTABLE;
+                    } else {
+                        let sc = 1.0 / nrm2.sqrt();
+                        for x in mr[..first].iter_mut() {
+                            *x = 0.0;
+                        }
+                        for (x, &v) in mr[first..]
+                            .iter_mut()
+                            .zip(&su(&self.small_u)[first][first..n])
+                        {
+                            *x = ak * v * sc;
+                        }
+                        self.scaling[row] = sc;
+                        self.sense[row] = if old & ZERO_ROW != 0 { 0 } else { old };
                     }
-                    ak * ak * rn2[first]
+                    self.mext[row] = last_nonzero(mr);
+                    continue;
                 } else {
+                    // A general row: normalised after the loop, when the
+                    // stores of its entries have retired (reading them back
+                    // at once stalls store forwarding)
+                    let u = su(&self.small_u);
                     let mut nrm = 0.0;
                     for (j, x) in mr.iter_mut().enumerate() {
                         let mut s = 0.0;
@@ -1646,7 +1758,9 @@ impl Daqp {
                         *x = s;
                         nrm += s * s;
                     }
-                    nrm
+                    self.gen_rows.push(row);
+                    self.scaling[row] = nrm;
+                    continue;
                 }
             } else {
                 mr.fill(0.0);
@@ -1659,34 +1773,88 @@ impl Daqp {
                 }
                 dot(mr, mr)
             };
-            // Keep the working-set marks (a row that was zero starts afresh)
-            let old = self.sense[row];
-            let base = if old & ZERO_ROW != 0 { 0 } else { old };
-            if nrm2 < zero_tol {
-                self.scaling[row] = 1.0;
-                self.sense[row] = ZERO_ROW | IMMUTABLE;
-            } else {
-                let s = 1.0 / nrm2.sqrt();
-                self.scaling[row] = s;
-                for x in mr.iter_mut() {
-                    *x *= s;
-                }
-                self.sense[row] = base;
-            }
+            normalize_m_row(
+                mr,
+                &mut self.sense[row],
+                &mut self.scaling[row],
+                nrm2,
+                zero_tol,
+            );
+            self.mext[row] = last_nonzero(mr);
         }
-        for row in 0..m {
-            let r = &self.mm[row * n..(row + 1) * n];
-            self.mext[row] = r.iter().rposition(|&x| x != 0.0).map_or(0, |p| p + 1);
+        for &row in &self.gen_rows {
+            let mr = &mut self.mm[row * n..(row + 1) * n];
+            let nrm2 = self.scaling[row];
+            normalize_m_row(
+                mr,
+                &mut self.sense[row],
+                &mut self.scaling[row],
+                nrm2,
+                zero_tol,
+            );
+            self.mext[row] = last_nonzero(mr);
         }
         self.reuse_miss = if kept > 0 {
             0
         } else {
             self.reuse_miss.saturating_add(1)
         };
+        // The next update compares the inverse factor only if it detects
+        // changes; otherwise an empty copy marks every row as changed.
+        self.rinv_prev.clear();
+        if self.reuse_miss < 2 || self.reuse_miss.is_multiple_of(16) {
+            if self.rinv_small {
+                for i in 0..n {
+                    self.rinv_prev
+                        .extend_from_slice(&su(&self.small_u)[i][i..n]);
+                }
+            } else {
+                self.rinv_prev.extend_from_slice(&self.rinv);
+            }
+        }
         self.m_valid = true;
         self.reset_workspace();
         self.pending_activate = true;
         Ok(())
+    }
+
+    /// Copy `a` into the workspace; with `detect`, compare it row by row
+    /// with the previous matrix (`row_dirty`) and update the nonzero
+    /// patterns of the rows that changed (`a_nz`, unless `ident`).
+    fn load_a(&mut self, a: &[f64], detect: bool, ident: bool) {
+        let (n, m) = (self.n, self.m);
+        let mw = n.div_ceil(64).max(1);
+        self.row_dirty.clear();
+        self.row_dirty.resize(m, true);
+        if detect {
+            self.a_nz.resize(m * mw, 0);
+            let stale = std::mem::replace(&mut self.nz_stale, false);
+            for row in 0..m {
+                let (new, old) = (
+                    &a[row * n..(row + 1) * n],
+                    &mut self.a[row * n..(row + 1) * n],
+                );
+                if same_bits(new, old) {
+                    self.row_dirty[row] = false;
+                    if !stale || ident {
+                        continue;
+                    }
+                } else {
+                    old.copy_from_slice(new);
+                    if ident {
+                        continue;
+                    }
+                }
+                let nz = &mut self.a_nz[row * mw..(row + 1) * mw];
+                nz.fill(0);
+                for (k, &v) in new.iter().enumerate() {
+                    nz[k / 64] |= u64::from(v != 0.0) << (k % 64);
+                }
+            }
+        } else {
+            self.a[..m * n].copy_from_slice(&a[..m * n]);
+            self.nz_stale = true;
+        }
     }
 
     /// The rest of [`Daqp::update_matrices`] for `H = I`: no factorisation,
@@ -1697,6 +1865,7 @@ impl Daqp {
         let (n, m) = (self.n, self.m);
         let off = |i: usize| (2 * n - i - 1) * i / 2;
         let was_ident = std::mem::replace(&mut self.h_ident, true);
+        self.rinv_small = false;
         if !was_ident || self.rinv.len() != arsum(n) {
             self.rinv.clear();
             self.rinv.resize(arsum(n), 0.0);
@@ -1792,25 +1961,53 @@ impl Daqp {
         }
         // v = R'^-1 f = Rinv' f
         let off = |i: usize| (2 * n - i - 1) * i / 2;
-        self.v.fill(0.0);
-        for j in 0..n {
-            let fj = f[j];
-            if fj != 0.0 {
-                axmy(&mut self.v[j..], -fj, &self.rinv[off(j) + j..off(j) + n]);
+        if self.rinv_small {
+            // Column sums over the square copy of the inverse factor of the
+            // small dense path (scalar reductions; the axpy form below is
+            // vectorised into loads that wait on the previous stores)
+            let u = su(&self.small_u);
+            for j in 0..n {
+                let mut s = 0.0;
+                for (i, &fi) in f[..=j].iter().enumerate() {
+                    s += fi * u[i][j];
+                }
+                self.v[j] = s;
+            }
+        } else {
+            self.v.fill(0.0);
+            for j in 0..n {
+                let fj = f[j];
+                if fj != 0.0 {
+                    axmy(&mut self.v[j..], -fj, &self.rinv[off(j) + j..off(j) + n]);
+                }
             }
         }
         // d = S b + M v
         self.reuse_ind = 0;
         self.v_zero = self.v.iter().all(|&x| x == 0.0);
-        if self.v_zero {
-            self.dlower[..m].fill(0.0);
+        if self.rinv_small && !self.v_zero {
+            // Short rows: the bounds are added as each product is formed
+            // (a separate pass would read back the fresh products)
+            mat_vec_ext_d(
+                &self.mm,
+                n,
+                &self.mext,
+                &self.v,
+                (&bu[..m], &bl[..m], &self.scaling[..m]),
+                &mut self.dupper[..m],
+                &mut self.dlower[..m],
+            );
         } else {
-            mat_vec_ext(&self.mm, n, &self.mext, &self.v, &mut self.dlower[..m]);
-        }
-        for i in 0..m {
-            let mv = self.dlower[i];
-            self.dupper[i] = bu[i] * self.scaling[i] + mv;
-            self.dlower[i] = bl[i] * self.scaling[i] + mv;
+            if self.v_zero {
+                self.dlower[..m].fill(0.0);
+            } else {
+                mat_vec_ext(&self.mm, n, &self.mext, &self.v, &mut self.dlower[..m]);
+            }
+            for i in 0..m {
+                let mv = self.dlower[i];
+                self.dupper[i] = bu[i] * self.scaling[i] + mv;
+                self.dlower[i] = bl[i] * self.scaling[i] + mv;
+            }
         }
         if self.pending_activate || self.n_active == 0 {
             self.reset_workspace();
@@ -1900,7 +2097,12 @@ impl Daqp {
             for j in 0..n {
                 let g = self.f[j] - eps * self.x[j];
                 if g != 0.0 {
-                    axmy(&mut self.v[j..], -g, &self.rinv[off(j) + j..off(j) + n]);
+                    let row = if self.rinv_small {
+                        &su(&self.small_u)[j][j..n]
+                    } else {
+                        &self.rinv[off(j) + j..off(j) + n]
+                    };
+                    axmy(&mut self.v[j..], -g, row);
                 }
             }
             self.reuse_ind = 0;
@@ -2199,11 +2401,27 @@ impl Daqp {
         for i in 0..n {
             self.x[i] = self.u[i] - self.v[i];
         }
-        if !self.h_ident {
+        if self.h_ident {
+        } else if self.rinv_small {
+            // Square copy of the small dense path
+            Self::apply_rinv_small(su(&self.small_u), n, &mut self.x);
+        } else {
             Self::apply_rinv(&self.rinv, n, &mut self.x);
         }
         for i in 0..self.n_active {
             self.lam_star[i] *= self.scaling[self.ws[i]];
+        }
+    }
+
+    /// `y ← Rinv y` with the inverse factor in `small_u` (plain sequential
+    /// sums: short rows).
+    fn apply_rinv_small(u: &Small, n: usize, y: &mut [f64]) {
+        for i in 0..n {
+            let mut s = 0.0;
+            for (&r, &yj) in u[i][i..n].iter().zip(&y[i..n]) {
+                s += r * yj;
+            }
+            y[i] = s;
         }
     }
 
@@ -2756,8 +2974,12 @@ impl Daqp {
                 continue;
             }
             let mu = self.mu[j];
-            let bound = (ep * self.scaling[j]).min(noise);
             let cand = self.dupper[j] - mu;
+            // Most rows are ruled out by their violation alone
+            if cand >= min_val && mu - self.dlower[j] >= min_val {
+                continue;
+            }
+            let bound = (ep * self.scaling[j]).min(noise);
             if cand < min_val && cand < bound {
                 add_ind = j;
                 is_upper = true;
@@ -3194,7 +3416,11 @@ impl Daqp {
             &mut self.zldl,
         );
         dfval += 0.5 * dot(&self.zldl[..n], &self.zldl[..n]);
-        Self::apply_rinv(&self.rinv, n, &mut self.zldl);
+        if self.rinv_small {
+            Self::apply_rinv_small(su(&self.small_u), n, &mut self.zldl);
+        } else {
+            Self::apply_rinv(&self.rinv, n, &mut self.zldl);
+        }
         for i in 0..n {
             self.x[i] += self.zldl[i];
         }
@@ -3445,6 +3671,53 @@ mod tests {
 
     /// An identity H takes the shortcut; switching between it and other
     /// Hessians in updates gives the solutions of fresh setups.
+    /// Change detection across regimes: H changes every step for a while
+    /// (detection backs off, then retries every 16 updates), then stays
+    /// constant with only some rows of A changing (rows of M are kept),
+    /// on the small dense path and the general one.
+    #[test]
+    fn changing_then_fixed_hessian_updates_match_setup() {
+        let mut seed = 11;
+        for n in [6, 20] {
+            let m = 2 * n;
+            let mut warm = Daqp::new(Settings::default());
+            let mut h = vec![0.0; n * n];
+            let mut a: Vec<f64> = (0..m * n).map(|_| rnd(&mut seed)).collect();
+            for step in 0..60 {
+                if step < 35 || step % 9 == 0 {
+                    // H = G Gᵀ + I, new
+                    let g: Vec<f64> = (0..n * n).map(|_| rnd(&mut seed)).collect();
+                    for i in 0..n {
+                        for j in 0..n {
+                            h[i * n + j] = (0..n).map(|k| g[i * n + k] * g[j * n + k]).sum::<f64>()
+                                + if i == j { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+                let r = step % m;
+                for j in 0..n {
+                    a[r * n + j] = rnd(&mut seed);
+                }
+                let f: Vec<f64> = (0..n).map(|_| rnd(&mut seed)).collect();
+                let bu: Vec<f64> = (0..m).map(|_| 0.3 + 0.1 * rnd(&mut seed)).collect();
+                let bl: Vec<f64> = bu.iter().map(|b| -b).collect();
+                let mut fresh = Daqp::new(Settings::default());
+                fresh.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+                assert!(fresh.solve().is_solved());
+                if step == 0 {
+                    warm.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+                } else {
+                    warm.update_matrices(&h, &a).unwrap();
+                    warm.update_vectors(&f, &bu, &bl).unwrap();
+                }
+                assert!(warm.solve().is_solved());
+                for (x, y) in warm.x().iter().zip(fresh.x()) {
+                    assert!((x - y).abs() < 1e-9, "n {n} step {step}: {x} vs {y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn identity_hessian_updates_match_setup() {
         let mut seed = 3;

@@ -47,7 +47,9 @@ with explicit slacks (the larger `W`, the slower the proximal method).
 Exact (L1) penalties `w·s` are soft constraints with a linear weight
 (`Daqp::set_soft_weights(&rho, &w)`): on a 7-DoF arm QP with two L1 slacks
 per row (weight 1e7) 1.35 µs instead of 5.1 µs with the slacks as variables,
-same solution.
+same solution. With the slacks eliminated and `H` and `A` new every tick,
+the warm tick (`update_matrices` + `update_vectors` + `solve`, n = 7, 7 L1
+soft rows) takes 0.61 µs against 0.59 µs for C DAQP (p99 0.70 / 0.65 µs).
 
 Settings (`misa_qp::Settings`) are DAQP's defaults; `block_patience > 0`
 turns on block exchanges (2 is what misa-wbc uses for `DaqpRsBlock`).
