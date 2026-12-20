@@ -13,7 +13,8 @@
 //! workspace. Reported: median / mean of the per-tick minimum over the
 //! passes, the iteration counts and a hash of the solutions (bit-exact
 //! comparison between builds). With `MISA_BENCH_CG=1` a single pass runs
-//! (for `valgrind --tool=callgrind --toggle-collect=*warm_pass*`);
+//! (for `valgrind --tool=callgrind --toggle-collect=*warm_pass*`, or
+//! `*steady_tick*` for the ticks from 2 on, without the cold start);
 //! `MISA_BENCH_WS=1` prints the size of every working set to stderr.
 
 use misa_qp::{DaqpOcp, Settings, Stage};
@@ -143,6 +144,14 @@ struct Seq {
     stages: Vec<Vec<StageData>>,
 }
 
+/// One solve of the steady part (ticks from 2 on), separate for
+/// `valgrind --toggle-collect=*steady_tick*`.
+#[inline(never)]
+fn steady_tick(s: &mut DaqpOcp, x0: &[f64], views: &[Stage]) -> misa_qp::Exit {
+    s.update(x0, views).expect("update");
+    s.solve()
+}
+
 #[inline(never)]
 fn warm_pass(
     seq: &Seq,
@@ -156,8 +165,12 @@ fn warm_pass(
     for (i, (x0, st)) in seq.x0.iter().zip(&seq.stages).enumerate() {
         let views: Vec<Stage> = st.iter().map(|s| s.view()).collect();
         let t0 = Instant::now();
-        s.update(x0, &views).expect("update");
-        let e = s.solve();
+        let e = if i >= 2 {
+            steady_tick(&mut s, x0, &views)
+        } else {
+            s.update(x0, &views).expect("update");
+            s.solve()
+        };
         let dt = t0.elapsed().as_secs_f64() * 1e6;
         assert!(e.is_solved(), "tick {i}: {e:?}");
         times[i] = times[i].min(dt);
