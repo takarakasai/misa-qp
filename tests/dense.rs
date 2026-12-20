@@ -113,7 +113,14 @@ fn assert_kkt(p: &Qp, qp: &DenseQp, what: &str) {
 #[test]
 fn random_problems_satisfy_kkt_cold_and_warm() {
     let mut rng = Lcg(7);
-    for &(n, me, mi) in &[(3, 0, 4), (8, 2, 12), (20, 5, 40), (12, 0, 0)] {
+    for &(n, me, mi) in &[
+        (3, 0, 4),
+        (8, 2, 12),
+        (20, 5, 40),
+        (12, 0, 0),
+        (33, 6, 40),
+        (40, 8, 44),
+    ] {
         for patience in [0, 2] {
             let mut warm = DenseQp::new(Settings {
                 block_patience: patience,
@@ -133,6 +140,31 @@ fn random_problems_satisfy_kkt_cold_and_warm() {
                 }
             }
         }
+    }
+}
+
+/// A new workspace takes the allocations of the last dropped one (of the
+/// thread): it solves exactly as a workspace with new allocations, also
+/// after problems of other sizes.
+#[test]
+fn reused_allocations_give_the_same_solutions() {
+    let mut rng = Lcg(23);
+    let big = random_qp(&mut rng, 30, 4, 50);
+    {
+        let mut ws = DenseQp::default();
+        ws.set_matrices_fixed(true);
+        assert_eq!(ws.solve(&big.view()), Exit::Optimal);
+    } // dropped: its allocations are kept for the next workspace
+    let mut reused = DenseQp::default(); // takes them
+    let mut fresh = DenseQp::default(); // nothing left to take
+    assert!(!reused.matrices_fixed());
+    for &(n, me, mi) in &[(5, 1, 8), (30, 4, 50), (12, 0, 20), (20, 5, 40), (3, 0, 0)] {
+        let p = random_qp(&mut rng, n, me, mi);
+        assert_eq!(reused.solve(&p.view()), fresh.solve(&p.view()));
+        assert_eq!(reused.x(), fresh.x());
+        assert_eq!(reused.lambda_iq(), fresh.lambda_iq());
+        reused.clear();
+        fresh = DenseQp::default();
     }
 }
 

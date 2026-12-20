@@ -1061,7 +1061,13 @@ impl ElastiQp {
         let (n, m, mp) = (self.n, self.m, self.mp);
         let mut pairs = Vec::new();
         let ct = &self.ct;
-        find_pairs_by(mp - m, n, |i, c| ct[(m + i) * n + c], &mut pairs);
+        find_pairs_by(
+            mp - m,
+            n,
+            |i, c| ct[(m + i) * n + c],
+            &mut pairs,
+            &mut Vec::new(),
+        );
         refill(&mut self.partner, mp, NONE);
         for (i, &j) in pairs.iter().enumerate() {
             if j != NONE {
