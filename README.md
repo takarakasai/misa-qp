@@ -59,7 +59,8 @@ against qpOASES, DAQP (C), ProxQP, OSQP, HPIPM, PIQP, ...) live in
 misa-wbc's `examples/solver_bench.rs`. In short (warm medians): Go2-scale
 WBC with fixed matrices ~3 µs vs ~16 µs for C DAQP; condensed LIP-ZMP MPC
 N=64 ~110 µs vs ~760 µs; uncondensed MPC (`ocp`) 2–3× faster than DAQP's C
-multistage solver. `ElastiQp` matches or beats the C++ ElastiQP: WBC with
+multistage solver, and 1.5–1.9× faster when `A`, `B` change every call
+(N=64: ~290 µs vs ~535 µs). `ElastiQp` matches or beats the C++ ElastiQP: WBC with
 fixed matrices 7.5 µs vs 14.5 µs warm, cold solves within ~10%; condensed
 MPC N=64 501 µs vs 708 µs warm.
 
