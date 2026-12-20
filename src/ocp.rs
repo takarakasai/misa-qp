@@ -35,6 +35,46 @@
 use crate::daqp::{Daqp, Exit, Settings, Stats, same_bits};
 
 const BIG: f64 = 1e30;
+/// `gnz`: no single nonzero / all zero.
+const NONE: usize = usize::MAX;
+const ZERO_G: usize = usize::MAX - 1;
+
+/// A constraint row `c x + d u`: a bound on one state (`c` has one
+/// nonzero, `d` none), on one input, or general.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowKind {
+    State(usize, f64),
+    Input(usize, f64),
+    General,
+}
+
+impl RowKind {
+    fn of(c: &[f64], d: &[f64]) -> Self {
+        let single = |v: &[f64]| {
+            let mut nz = v.iter().enumerate().filter(|(_, x)| **x != 0.0);
+            match (nz.next(), nz.next()) {
+                (Some((j, &x)), None) => Some((j, x)),
+                _ => None,
+            }
+        };
+        let none = |v: &[f64]| v.iter().all(|x| *x == 0.0);
+        match (single(c), single(d)) {
+            (Some((j, x)), None) if none(d) => RowKind::State(j, x),
+            (None, Some((j, x))) if none(c) => RowKind::Input(j, x),
+            _ => RowKind::General,
+        }
+    }
+}
+
+/// `init + a·b` for short vectors (one accumulator, in order).
+#[inline(always)]
+fn sdot_acc(init: f64, a: &[f64], b: &[f64]) -> f64 {
+    let mut s = init;
+    for (x, y) in a.iter().zip(b) {
+        s += x * y;
+    }
+    s
+}
 
 /// One stage of the OCP: dynamics `x_{k+1} = A x_k + B u_k + bias`, cost
 /// `½xᵀQx + ½uᵀRu + uᵀSx + qᵀx + rᵀu`, constraints
@@ -118,6 +158,21 @@ pub struct DaqpOcp {
     // M (m·nv) and the identity Hessian of the LDP
     mm: Vec<f64>,
     eye: Vec<f64>,
+    // Scratch of build_m: closed loop A + B K, (B L⁻ᵀ)ᵀ, g of each row and
+    // its single nonzero, the moved block Ψ
+    acl: Vec<f64>,
+    blt: Vec<f64>,
+    gm: Vec<f64>,
+    gnz: Vec<usize>,
+    psi: Vec<f64>,
+    psi2: Vec<f64>,
+    // Kind of each constraint row (bound on one state or input?)
+    row_kind: Vec<RowKind>,
+    tmp_h: Vec<f64>,
+    tmp_ru: Vec<f64>,
+    tmp_ws: Vec<(usize, bool)>,
+    tmp_moved: Vec<(usize, bool)>,
+    tmp_dx: Vec<f64>,
     // Vectors: feed-forward, LQR trajectory, LDP bounds
     kff: Vec<f64>,
     pv: Vec<f64>,
@@ -175,6 +230,18 @@ impl DaqpOcp {
             p: Vec::new(),
             mm: Vec::new(),
             eye: Vec::new(),
+            acl: Vec::new(),
+            blt: Vec::new(),
+            gm: Vec::new(),
+            gnz: Vec::new(),
+            psi: Vec::new(),
+            psi2: Vec::new(),
+            row_kind: Vec::new(),
+            tmp_h: Vec::new(),
+            tmp_ru: Vec::new(),
+            tmp_ws: Vec::new(),
+            tmp_moved: Vec::new(),
+            tmp_dx: Vec::new(),
             kff: Vec::new(),
             pv: Vec::new(),
             du: Vec::new(),
@@ -277,9 +344,17 @@ impl DaqpOcp {
                 self.nv, self.m, &self.eye, &self.zero, &self.mm, &self.du, &self.dl,
             )
         } else if changed {
-            self.ldp
-                .update_matrices(&self.eye, &self.mm)
-                .and_then(|_| self.ldp.update_vectors(&self.zero, &self.du, &self.dl))
+            // When the working set will be moved anyway, do not rebuild the
+            // old one for the new matrices first.
+            let will_shift = !self.prev_ws.is_empty()
+                && self.shift != ShiftMode::Off
+                && (self.shift == ShiftMode::Always || self.use_shift);
+            self.ldp.update_matrices(&self.eye, &self.mm).and_then(|_| {
+                if will_shift {
+                    self.ldp.deactivate();
+                }
+                self.ldp.update_vectors(&self.zero, &self.du, &self.dl)
+            })
         } else {
             self.ldp.update_vectors(&self.zero, &self.du, &self.dl)
         };
@@ -343,15 +418,18 @@ impl DaqpOcp {
         self.rollout();
         // Working set of the solution, and which warm start would have been
         // closer to it.
-        let mut cur: Vec<(usize, bool)> = self
-            .ldp
-            .working_set()
-            .iter()
-            .map(|&id| (id, self.ldp.active_at_lower(id)))
-            .collect();
+        let mut cur = std::mem::take(&mut self.tmp_ws);
+        cur.clear();
+        cur.extend(
+            self.ldp
+                .working_set()
+                .iter()
+                .map(|&id| (id, self.ldp.active_at_lower(id))),
+        );
         cur.sort_unstable();
         if self.shift == ShiftMode::Auto && !self.prev_ws.is_empty() {
-            let mut moved: Vec<(usize, bool)> = Vec::with_capacity(self.prev_ws.len() + 4);
+            let mut moved = std::mem::take(&mut self.tmp_moved);
+            moved.clear();
             for &(id, lo) in &self.prev_ws {
                 let (mv, kept) = self.shift_map(id);
                 for r in [mv, kept].into_iter().flatten() {
@@ -364,8 +442,9 @@ impl DaqpOcp {
             if d_shift != d_same {
                 self.use_shift = d_shift < d_same;
             }
+            self.tmp_moved = moved;
         }
-        self.prev_ws = cur;
+        self.tmp_ws = std::mem::replace(&mut self.prev_ws, cur);
         exit
     }
 
@@ -409,6 +488,8 @@ impl DaqpOcp {
         self.b.resize(n_st * nx * nu, 0.0);
         self.c.resize(acc * nx, 0.0);
         self.d.resize(acc * nu, 0.0);
+        self.row_kind.clear();
+        self.row_kind.resize(acc, RowKind::General);
         self.k.resize(n_st * nu * nx, 0.0);
         self.l.resize(n_st * nu * nu, 0.0);
         self.lti.resize(n_st * nu * nu, 0.0);
@@ -456,6 +537,7 @@ impl DaqpOcp {
     }
 
     /// Riccati recursion over the matrices: K_k, L_k, L_k⁻ᵀ, P_k.
+    #[inline(never)]
     fn factor(&mut self, stages: &[Stage]) -> Result<(), Exit> {
         let (n_st, nx, nu) = (self.n_st, self.nx, self.nu);
         // Row-major copies of A, B, C, D
@@ -481,53 +563,45 @@ impl DaqpOcp {
                 for j in 0..nu {
                     self.d[(o + i) * nu + j] = cm(s.d, g, i, j);
                 }
+                let cr = &self.c[(o + i) * nx..(o + i + 1) * nx];
+                let dr = &self.d[(o + i) * nu..(o + i + 1) * nu];
+                self.row_kind[o + i] = RowKind::of(cr, dr);
             }
         }
-        let mut pa = vec![0.0; nx * nx];
-        let mut pb = vec![0.0; nx * nu];
+        // Pᵀ-products stored transposed (column j contiguous) so that every
+        // sum below is a dot product of contiguous slices: the input
+        // matrices are column-major already.
+        let mut pat = vec![0.0; nx * nx];
+        let mut pbt = vec![0.0; nx * nu];
         let mut ruu = vec![0.0; nu * nu];
         let mut rux = vec![0.0; nu * nx];
+        let mut y = vec![0.0; nu];
         let pn = n_st * nx * nx;
         self.p[pn..].fill(0.0);
         for k in (0..n_st).rev() {
             let s = &stages[k];
-            let a = &self.a[k * nx * nx..(k + 1) * nx * nx];
-            let b = &self.b[k * nx * nu..(k + 1) * nx * nu];
+            let (sa, sb) = (&s.a[..nx * nx], &s.b[..nx * nu]);
             let (pk, pnext) = self.p.split_at_mut((k + 1) * nx * nx);
             let pnext = &pnext[..nx * nx];
             let pk = &mut pk[k * nx * nx..];
-            // PA = P A, PB = P B
-            for i in 0..nx {
-                for j in 0..nx {
-                    let mut acc = 0.0;
-                    for t in 0..nx {
-                        acc += pnext[i * nx + t] * a[t * nx + j];
-                    }
-                    pa[i * nx + j] = acc;
+            // (P A)ᵀ, (P B)ᵀ
+            for (i, pr) in pnext.chunks_exact(nx).enumerate() {
+                for (j, ac) in sa.chunks_exact(nx).enumerate() {
+                    pat[j * nx + i] = sdot_acc(0.0, pr, ac);
                 }
-                for j in 0..nu {
-                    let mut acc = 0.0;
-                    for t in 0..nx {
-                        acc += pnext[i * nx + t] * b[t * nu + j];
-                    }
-                    pb[i * nu + j] = acc;
+                for (j, bc) in sb.chunks_exact(nx).enumerate() {
+                    pbt[j * nx + i] = sdot_acc(0.0, pr, bc);
                 }
             }
             // Ruu = R + Bᵀ P B (symmetrised), Rux = S + Bᵀ P A
-            for i in 0..nu {
+            for (i, bc) in sb.chunks_exact(nx).enumerate() {
                 for j in 0..nu {
-                    let mut acc = 0.5 * (cm(s.r_mat, nu, i, j) + cm(s.r_mat, nu, j, i));
-                    for t in 0..nx {
-                        acc += b[t * nu + i] * pb[t * nu + j];
-                    }
-                    ruu[i * nu + j] = acc;
+                    let r0 = 0.5 * (cm(s.r_mat, nu, i, j) + cm(s.r_mat, nu, j, i));
+                    ruu[i * nu + j] = sdot_acc(r0, bc, &pbt[j * nx..(j + 1) * nx]);
                 }
                 for j in 0..nx {
-                    let mut acc = cm(s.s_mat, nu, i, j);
-                    for t in 0..nx {
-                        acc += b[t * nu + i] * pa[t * nx + j];
-                    }
-                    rux[i * nx + j] = acc;
+                    let s0 = cm(s.s_mat, nu, i, j);
+                    rux[i * nx + j] = sdot_acc(s0, bc, &pat[j * nx..(j + 1) * nx]);
                 }
             }
             // Cholesky Ruu = L Lᵀ
@@ -567,7 +641,6 @@ impl DaqpOcp {
             }
             // K = −Ruu⁻¹ Rux, column by column
             let kk = &mut self.k[k * nu * nx..(k + 1) * nu * nx];
-            let mut y = vec![0.0; nu];
             for j in 0..nx {
                 for i in 0..nu {
                     y[i] = rux[i * nx + j];
@@ -579,11 +652,10 @@ impl DaqpOcp {
             }
             // P_k = Q + Aᵀ P A + Ruxᵀ K
             for i in 0..nx {
+                let ac = &sa[i * nx..(i + 1) * nx];
                 for j in i..nx {
-                    let mut acc = 0.5 * (cm(s.q_mat, nx, i, j) + cm(s.q_mat, nx, j, i));
-                    for t in 0..nx {
-                        acc += a[t * nx + i] * pa[t * nx + j];
-                    }
+                    let q0 = 0.5 * (cm(s.q_mat, nx, i, j) + cm(s.q_mat, nx, j, i));
+                    let mut acc = sdot_acc(q0, ac, &pat[j * nx..(j + 1) * nx]);
                     for t in 0..nu {
                         acc += rux[t * nx + i] * kk[t * nx + j];
                     }
@@ -600,86 +672,152 @@ impl DaqpOcp {
     }
 
     /// M: the row of constraint i of stage k is (d L_k⁻ᵀ) at v_k and
-    /// gᵀ Φ B_j L_j⁻ᵀ at v_j, j < k, with g = cᵀ + Kᵀ d moved backward by the
-    /// closed-loop A_j + B_j K_j.
+    /// gᵀ Φ(k, j+1) B_j L_j⁻ᵀ at v_j, j < k, with g = cᵀ + Kᵀ d and Φ the
+    /// closed-loop transition (products of A_s + B_s K_s). Formed stage by
+    /// stage with all of `Φ(k, j+1) B_j L_j⁻ᵀ`, j < k, side by side, moved
+    /// forward through the closed loop; each stage's rows take g times it
+    /// (a row with a single nonzero in g, such as a bound on one state,
+    /// takes a scaled row). Entries above the block diagonal stay zero from
+    /// the resize.
+    #[inline(never)]
     fn build_m(&mut self) {
         let (n_st, nx, nu, nv) = (self.n_st, self.nx, self.nu, self.nv);
-        // Closed-loop A + B K and B L⁻ᵀ per stage
-        let mut acl = vec![0.0; n_st * nx * nx];
-        let mut bl = vec![0.0; n_st * nx * nu];
+        // Closed-loop A + B K (row-major) and (B L⁻ᵀ)ᵀ (nu × nx) per stage
+        self.acl.resize(n_st * nx * nx, 0.0);
+        self.blt.resize(n_st * nu * nx, 0.0);
         for k in 0..n_st {
-            let a = &self.a[k * nx * nx..];
-            let b = &self.b[k * nx * nu..];
-            let kk = &self.k[k * nu * nx..];
-            let lti = &self.lti[k * nu * nu..];
+            let a = &self.a[k * nx * nx..(k + 1) * nx * nx];
+            let b = &self.b[k * nx * nu..(k + 1) * nx * nu];
+            let kk = &self.k[k * nu * nx..(k + 1) * nu * nx];
+            let lti = &self.lti[k * nu * nu..(k + 1) * nu * nu];
+            let acl = &mut self.acl[k * nx * nx..(k + 1) * nx * nx];
+            let blt = &mut self.blt[k * nu * nx..(k + 1) * nu * nx];
             for i in 0..nx {
+                let bi = &b[i * nu..(i + 1) * nu];
                 for j in 0..nx {
                     let mut acc = a[i * nx + j];
                     for t in 0..nu {
-                        acc += b[i * nu + t] * kk[t * nx + j];
+                        acc += bi[t] * kk[t * nx + j];
                     }
-                    acl[k * nx * nx + i * nx + j] = acc;
+                    acl[i * nx + j] = acc;
                 }
                 for j in 0..nu {
                     let mut acc = 0.0;
                     for t in 0..=j {
-                        acc += b[i * nu + t] * lti[t * nu + j];
+                        acc += bi[t] * lti[t * nu + j];
                     }
-                    bl[k * nx * nu + i * nu + j] = acc;
+                    blt[j * nx + i] = acc;
                 }
             }
         }
-        self.mm.fill(0.0);
-        let mut g = vec![0.0; nx];
-        let mut g2 = vec![0.0; nx];
+        // g of every row (m × nx), its single nonzero if it has one, and
+        // the block on the diagonal (d L_k⁻ᵀ)
+        let m = self.m;
+        self.gm.resize(m * nx, 0.0);
+        self.gnz.resize(m, NONE);
         for k in 0..n_st {
-            let kk = &self.k[k * nu * nx..];
-            let lti = &self.lti[k * nu * nu..];
+            let kk = &self.k[k * nu * nx..(k + 1) * nu * nx];
+            let lti = &self.lti[k * nu * nu..(k + 1) * nu * nu];
             for r in self.goff[k]..self.goff[k + 1] {
                 let dr = &self.d[r * nu..(r + 1) * nu];
                 let cr = &self.c[r * nx..(r + 1) * nx];
-                let row = &mut self.mm[r * nv..(r + 1) * nv];
+                let row = &mut self.mm[r * nv + k * nu..r * nv + (k + 1) * nu];
                 for j in 0..nu {
                     let mut acc = 0.0;
                     for t in 0..=j {
                         acc += dr[t] * lti[t * nu + j];
                     }
-                    row[k * nu + j] = acc;
+                    row[j] = acc;
                 }
-                for j in 0..nx {
-                    let mut acc = cr[j];
-                    for t in 0..nu {
-                        acc += dr[t] * kk[t * nx + j];
-                    }
-                    g[j] = acc;
-                }
-                for s in (0..k).rev() {
-                    let blk = &bl[s * nx * nu..];
-                    for j in 0..nu {
-                        let mut acc = 0.0;
-                        for t in 0..nx {
-                            acc += g[t] * blk[t * nu + j];
+                let g = &mut self.gm[r * nx..(r + 1) * nx];
+                g.copy_from_slice(cr);
+                for (t, &dt) in dr.iter().enumerate() {
+                    if dt != 0.0 {
+                        for (gj, &kv) in g.iter_mut().zip(&kk[t * nx..(t + 1) * nx]) {
+                            *gj += dt * kv;
                         }
-                        row[s * nu + j] = acc;
                     }
-                    if s > 0 {
-                        let ac = &acl[s * nx * nx..];
-                        for j in 0..nx {
-                            let mut acc = 0.0;
-                            for t in 0..nx {
-                                acc += g[t] * ac[t * nx + j];
+                }
+                let mut nz = g.iter().enumerate().filter(|(_, v)| **v != 0.0);
+                self.gnz[r] = match (nz.next(), nz.next()) {
+                    (Some((j, _)), None) => j,
+                    (None, _) => ZERO_G,
+                    _ => NONE,
+                };
+            }
+        }
+        // Blocks below the diagonal, stage by stage: Ψ (nx × k·nu,
+        // row-major with row stride nv) holds Φ(k, j+1) B_j L_j⁻ᵀ in column
+        // block j < k; the rows of stage k take g Ψ, and Ψ moves on as
+        // [(A_k + B_k K_k) Ψ, B_k L_k⁻ᵀ]. Long rows keep the inner loops
+        // long even for a few states and inputs.
+        let mut psi = std::mem::take(&mut self.psi);
+        let mut psi2 = std::mem::take(&mut self.psi2);
+        psi.resize(nx * nv, 0.0);
+        psi2.resize(nx * nv, 0.0);
+        for k in 1..n_st {
+            let w = k * nu; // columns in use
+            // Ψ ← [(A + B K)_{k−1} Ψ, B_{k−1} L_{k−1}⁻ᵀ]
+            let acl = &self.acl[(k - 1) * nx * nx..k * nx * nx];
+            let blt = &self.blt[(k - 1) * nu * nx..k * nu * nx];
+            for i in 0..nx {
+                let out = &mut psi2[i * nv..i * nv + w];
+                let ar = &acl[i * nx..(i + 1) * nx];
+                let wp = w - nu;
+                if wp > 0 {
+                    let (o, rest) = out.split_at_mut(wp);
+                    o.copy_from_slice(&psi[..wp]);
+                    for x in o.iter_mut() {
+                        *x *= ar[0];
+                    }
+                    for t in 1..nx {
+                        let at = ar[t];
+                        for (x, &p) in o.iter_mut().zip(&psi[t * nv..t * nv + wp]) {
+                            *x += at * p;
+                        }
+                    }
+                    for (j, x) in rest.iter_mut().enumerate() {
+                        *x = blt[j * nx + i];
+                    }
+                } else {
+                    for (j, x) in out.iter_mut().enumerate() {
+                        *x = blt[j * nx + i];
+                    }
+                }
+            }
+            std::mem::swap(&mut psi, &mut psi2);
+            for r in self.goff[k]..self.goff[k + 1] {
+                let out = &mut self.mm[r * nv..r * nv + w];
+                match self.gnz[r] {
+                    NONE => {
+                        let g = &self.gm[r * nx..(r + 1) * nx];
+                        for (x, &p) in out.iter_mut().zip(&psi[..w]) {
+                            *x = g[0] * p;
+                        }
+                        for t in 1..nx {
+                            let gt = g[t];
+                            for (x, &p) in out.iter_mut().zip(&psi[t * nv..t * nv + w]) {
+                                *x += gt * p;
                             }
-                            g2[j] = acc;
                         }
-                        std::mem::swap(&mut g, &mut g2);
+                    }
+                    ZERO_G => out.fill(0.0),
+                    t => {
+                        let gt = self.gm[r * nx + t];
+                        for (x, &p) in out.iter_mut().zip(&psi[t * nv..t * nv + w]) {
+                            *x = gt * p;
+                        }
                     }
                 }
             }
         }
+        self.psi = psi;
+        self.psi2 = psi2;
     }
 
     /// Riccati pass over the vectors (feed-forward k_k), the LQR rollout
     /// from x0 and the LDP bounds.
+    #[inline(never)]
     fn vectors(&mut self, x0: &[f64], stages: &[Stage]) -> Result<(), Exit> {
         let (n_st, nx, nu) = (self.n_st, self.nx, self.nu);
         for s in stages {
@@ -697,31 +835,25 @@ impl DaqpOcp {
         }
         let pn = n_st * nx;
         self.pv[pn..].fill(0.0);
-        let mut h = vec![0.0; nx];
-        let mut ru = vec![0.0; nu];
+        let mut h = std::mem::take(&mut self.tmp_h);
+        let mut ru = std::mem::take(&mut self.tmp_ru);
+        h.resize(nx, 0.0);
+        ru.resize(nu, 0.0);
         for k in (0..n_st).rev() {
             let s = &stages[k];
-            let a = &self.a[k * nx * nx..];
-            let b = &self.b[k * nx * nu..];
-            let kk = &self.k[k * nu * nx..];
+            // Column-major A and B: column i is contiguous
+            let (sa, sb) = (&s.a[..nx * nx], &s.b[..nx * nu]);
+            let kk = &self.k[k * nu * nx..(k + 1) * nu * nx];
             let pnext = &self.p[(k + 1) * nx * nx..(k + 2) * nx * nx];
             let (pk, pvn) = self.pv.split_at_mut((k + 1) * nx);
             let pk = &mut pk[k * nx..];
             // h = P_{k+1} b + p_{k+1}
-            for i in 0..nx {
-                let mut acc = pvn[i];
-                for t in 0..nx {
-                    acc += pnext[i * nx + t] * s.bias[t];
-                }
-                h[i] = acc;
+            for ((hi, pr), &pi) in h.iter_mut().zip(pnext.chunks_exact(nx)).zip(&pvn[..nx]) {
+                *hi = sdot_acc(pi, pr, s.bias);
             }
             // ru = r + Bᵀ h; k = −Ruu⁻¹ ru
-            for i in 0..nu {
-                let mut acc = s.r[i];
-                for t in 0..nx {
-                    acc += b[t * nu + i] * h[t];
-                }
-                ru[i] = acc;
+            for ((ri, bc), &r0) in ru.iter_mut().zip(sb.chunks_exact(nx)).zip(s.r) {
+                *ri = sdot_acc(r0, bc, &h);
             }
             let kf = &mut self.kff[k * nu..(k + 1) * nu];
             kf.copy_from_slice(&ru);
@@ -730,17 +862,16 @@ impl DaqpOcp {
                 *v = -*v;
             }
             // p_k = q + Aᵀ h + Kᵀ ru
-            for i in 0..nx {
-                let mut acc = s.q[i];
-                for t in 0..nx {
-                    acc += a[t * nx + i] * h[t];
-                }
+            for (i, ac) in sa.chunks_exact(nx).enumerate() {
+                let mut acc = sdot_acc(s.q[i], ac, &h);
                 for t in 0..nu {
                     acc += kk[t * nx + i] * ru[t];
                 }
                 pk[i] = acc;
             }
         }
+        self.tmp_h = h;
+        self.tmp_ru = ru;
         // LQR rollout and the bounds
         self.xs[..nx].copy_from_slice(x0);
         for k in 0..n_st {
@@ -749,15 +880,19 @@ impl DaqpOcp {
             let (xk, xn) = self.xs.split_at_mut((k + 1) * nx);
             let xk = &xk[k * nx..];
             let u = &self.us[k * nu..(k + 1) * nu];
-            for r in self.goff[k]..self.goff[k + 1] {
-                let j = r - self.goff[k];
-                let mut g = 0.0;
-                for t in 0..nx {
-                    g += self.c[r * nx + t] * xk[t];
-                }
-                for t in 0..nu {
-                    g += self.d[r * nu + t] * u[t];
-                }
+            let o = self.goff[k];
+            for r in o..self.goff[k + 1] {
+                let j = r - o;
+                // c x + d u; a bound on one state or input (one nonzero
+                // in c and d) reads it directly, the same number
+                let g = match self.row_kind[r] {
+                    RowKind::State(t, c) => c * xk[t],
+                    RowKind::Input(t, d) => d * u[t],
+                    RowKind::General => {
+                        let g = sdot_acc(0.0, &self.c[r * nx..(r + 1) * nx], xk);
+                        sdot_acc(g, &self.d[r * nu..(r + 1) * nu], u)
+                    }
+                };
                 self.du[r] = if s.upper[j] >= BIG {
                     BIG
                 } else {
@@ -811,9 +946,12 @@ impl DaqpOcp {
         let v = self.ldp.x();
         self.xs.copy_from_slice(&self.xl);
         self.us.copy_from_slice(&self.ul);
-        let mut dx = vec![0.0; nx];
-        let mut dxn = vec![0.0; nx];
-        let mut du = vec![0.0; nu];
+        let mut buf = std::mem::take(&mut self.tmp_dx);
+        buf.clear();
+        buf.resize(2 * nx + nu, 0.0);
+        let (dx, rest) = buf.split_at_mut(nx);
+        let (dxn, du) = rest.split_at_mut(nx);
+        let (mut dx, mut dxn) = (dx, dxn);
         for k in 0..n_st {
             let kk = &self.k[k * nu * nx..];
             let lti = &self.lti[k * nu * nu..];
@@ -843,6 +981,7 @@ impl DaqpOcp {
             }
             std::mem::swap(&mut dx, &mut dxn);
         }
+        self.tmp_dx = buf;
     }
 }
 
@@ -1000,5 +1139,225 @@ mod tests {
                 g1[r] - g0[r]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_structure {
+    use super::*;
+
+    /// Owned stage data (column-major).
+    struct Owned {
+        a: Vec<f64>,
+        b: Vec<f64>,
+        bias: Vec<f64>,
+        qm: Vec<f64>,
+        rm: Vec<f64>,
+        sm: Vec<f64>,
+        q: Vec<f64>,
+        r: Vec<f64>,
+        c: Vec<f64>,
+        d: Vec<f64>,
+        lo: Vec<f64>,
+        up: Vec<f64>,
+    }
+
+    fn rnd(seed: &mut u64) -> f64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*seed >> 11) as f64 / (1u64 << 53) as f64) - 0.5
+    }
+
+    /// Stages with different A, B per stage and rows of every kind: a
+    /// bound on one state, on one input, general, and all zero.
+    fn stages(n: usize, nx: usize, nu: usize, seed: &mut u64) -> Vec<Owned> {
+        let ng = 5;
+        (0..n)
+            .map(|k| {
+                let mut a = vec![0.0; nx * nx];
+                for i in 0..nx {
+                    for j in 0..nx {
+                        a[j * nx + i] = if i == j { 1.0 } else { 0.0 } + 0.2 * rnd(seed);
+                    }
+                }
+                let b: Vec<f64> = (0..nx * nu).map(|_| rnd(seed)).collect();
+                let mut qm = vec![0.0; nx * nx];
+                let mut rm = vec![0.0; nu * nu];
+                for i in 0..nx {
+                    qm[i * nx + i] = 1.0 + rnd(seed).abs();
+                }
+                for i in 0..nu {
+                    rm[i * nu + i] = 0.1 + rnd(seed).abs();
+                }
+                let mut c = vec![0.0; ng * nx];
+                let mut d = vec![0.0; ng * nu];
+                // row 0: state bound (scaled), row 1: input bound, row 2:
+                // general, row 3: zero, row 4: general without d
+                c[(k % nx) * ng] = 2.0;
+                d[((k + 1) % nu) * ng + 1] = -1.5;
+                for j in 0..nx {
+                    c[j * ng + 2] = rnd(seed);
+                    c[j * ng + 4] = rnd(seed);
+                }
+                for j in 0..nu {
+                    d[j * ng + 2] = rnd(seed);
+                }
+                Owned {
+                    a,
+                    b,
+                    bias: (0..nx).map(|_| 0.1 * rnd(seed)).collect(),
+                    qm,
+                    rm,
+                    sm: vec![0.0; nu * nx],
+                    q: (0..nx).map(|_| rnd(seed)).collect(),
+                    r: (0..nu).map(|_| rnd(seed)).collect(),
+                    c,
+                    d,
+                    lo: vec![-1.0, -1.0, -1.0, -1.0, f64::NEG_INFINITY],
+                    up: vec![1.0, 1.0, 1.0, 1.0, 0.3],
+                }
+            })
+            .collect()
+    }
+
+    fn view(o: &Owned) -> Stage<'_> {
+        Stage {
+            a: &o.a,
+            b: &o.b,
+            bias: &o.bias,
+            q_mat: &o.qm,
+            r_mat: &o.rm,
+            s_mat: &o.sm,
+            q: &o.q,
+            r: &o.r,
+            c: &o.c,
+            d: &o.d,
+            lower: &o.lo,
+            upper: &o.up,
+        }
+    }
+
+    /// Constraint values c x + d u along a trajectory.
+    fn g(st: &[Owned], nx: usize, nu: usize, xs: &[f64], us: &[f64]) -> Vec<f64> {
+        let mut out = vec![];
+        for (k, s) in st.iter().enumerate() {
+            let ng = s.lo.len();
+            for i in 0..ng {
+                let mut v = 0.0;
+                for t in 0..nx {
+                    v += s.c[t * ng + i] * xs[k * nx + t];
+                }
+                for t in 0..nu {
+                    v += s.d[t * ng + i] * us[k * nu + t];
+                }
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn m_and_bounds_match_rollout_time_varying() {
+        let mut seed = 7;
+        for (nx, nu, n) in [(3, 2, 6), (4, 1, 5), (2, 3, 4)] {
+            let st = stages(n, nx, nu, &mut seed);
+            let views: Vec<Stage> = st.iter().map(view).collect();
+            let x0: Vec<f64> = (0..nx).map(|_| rnd(&mut seed)).collect();
+            let mut s = DaqpOcp::default();
+            s.update(&x0, &views).unwrap();
+            let kinds: Vec<RowKind> = s.row_kind.clone();
+            assert!(matches!(kinds[0], RowKind::State(_, _)));
+            assert!(matches!(kinds[1], RowKind::Input(_, _)));
+            assert_eq!(kinds[2], RowKind::General);
+            let (xs0, us0) = (s.xs.clone(), s.us.clone());
+            let g0 = g(&st, nx, nu, &xs0, &us0);
+            // Bounds of the LDP
+            let m = s.m();
+            for r in 0..m {
+                let (k, j) = (r / 5, r % 5);
+                let up = st[k].up[j];
+                let lo = st[k].lo[j];
+                assert!((s.du[r] - (up - g0[r])).abs() < 1e-12, "du {r}");
+                if lo.is_finite() {
+                    assert!((s.dl[r] - (lo - g0[r])).abs() < 1e-12, "dl {r}");
+                }
+            }
+            // Rollout with a deviation v
+            let v: Vec<f64> = (0..n * nu).map(|i| (i as f64 * 0.7).sin()).collect();
+            let mut xs = xs0.clone();
+            let mut us = us0.clone();
+            for k in 0..n {
+                for i in 0..nu {
+                    let mut u = s.kff[k * nu + i];
+                    for t in 0..nx {
+                        u += s.k[k * nu * nx + i * nx + t] * xs[k * nx + t];
+                    }
+                    for t in i..nu {
+                        u += s.lti[k * nu * nu + i * nu + t] * v[k * nu + t];
+                    }
+                    us[k * nu + i] = u;
+                }
+                for i in 0..nx {
+                    let mut acc = st[k].bias[i];
+                    for t in 0..nx {
+                        acc += st[k].a[t * nx + i] * xs[k * nx + t];
+                    }
+                    for t in 0..nu {
+                        acc += st[k].b[t * nx + i] * us[k * nu + t];
+                    }
+                    xs[(k + 1) * nx + i] = acc;
+                }
+            }
+            let g1 = g(&st, nx, nu, &xs, &us);
+            let nv = n * nu;
+            for r in 0..m {
+                let mv: f64 = (0..nv).map(|j| s.mm[r * nv + j] * v[j]).sum();
+                assert!(
+                    (mv - (g1[r] - g0[r])).abs() < 1e-10,
+                    "nx {nx} nu {nu} row {r}: {mv} vs {}",
+                    g1[r] - g0[r]
+                );
+            }
+            // A second update with other matrices reuses the buffers
+            let st2 = stages(n, nx, nu, &mut seed);
+            let views2: Vec<Stage> = st2.iter().map(view).collect();
+            s.update(&x0, &views2).unwrap();
+            let mut fresh = DaqpOcp::default();
+            fresh.update(&x0, &views2).unwrap();
+            assert_eq!(s.mm, fresh.mm);
+            assert_eq!(s.du, fresh.du);
+        }
+    }
+
+    /// Matrices that change every call (warm, moved working set) give the
+    /// solutions of cold solves.
+    #[test]
+    fn time_varying_warm_matches_cold() {
+        let mut seed = 11;
+        let (nx, nu, n) = (3, 2, 8);
+        let mut warm = DaqpOcp::default();
+        let mut solved = 0;
+        for shift in [ShiftMode::Auto, ShiftMode::Always, ShiftMode::Off] {
+            warm.shift = shift;
+            for tick in 0..12 {
+                let st = stages(n, nx, nu, &mut seed);
+                let views: Vec<Stage> = st.iter().map(view).collect();
+                let x0: Vec<f64> = (0..nx).map(|_| 0.5 * rnd(&mut seed)).collect();
+                let mut cold = DaqpOcp::default();
+                cold.update(&x0, &views).unwrap();
+                let ec = cold.solve();
+                warm.update(&x0, &views).unwrap();
+                let ew = warm.solve();
+                assert_eq!(ec.is_solved(), ew.is_solved(), "tick {tick}");
+                if ec.is_solved() {
+                    solved += 1;
+                    for (a, b) in warm.controls().iter().zip(cold.controls()) {
+                        assert!((a - b).abs() < 1e-8, "tick {tick}: {a} vs {b}");
+                    }
+                }
+            }
+        }
+        assert!(solved >= 30, "{solved}");
     }
 }
