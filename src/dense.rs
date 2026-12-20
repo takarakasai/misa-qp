@@ -259,8 +259,9 @@ impl DenseQp {
     /// matrices promise and the stage layout are kept.
     pub fn clear(&mut self) {
         let settings = self.solver.settings.clone();
+        let old = std::mem::take(&mut self.solver);
         *self = Self {
-            solver: Daqp::new(settings),
+            solver: Daqp::recycle(settings, old),
             matrices_fixed: self.matrices_fixed,
             stage_shift: self.stage_shift,
             no_pairing: self.no_pairing,
