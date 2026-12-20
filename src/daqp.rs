@@ -155,6 +155,152 @@ fn last_nonzero(row: &[f64]) -> usize {
     }
 }
 
+/// Row `i` of the upper Cholesky factor in the packed `r` (rows `< i`
+/// done, row `i` holding `H`): `r[i][j] -= Σ_{k<i} R[k][i] R[k][j]`, `j ≥ i`,
+/// four columns at a time (ascending `k`, as the right-looking update).
+fn chol_row_tile(r: &mut [f64], n: usize, i: usize) {
+    let off = |k: usize| (2 * n - k - 1) * k / 2;
+    let base = off(i);
+    let mut j = i;
+    // Eight columns per pass: two independent chains of four sums.
+    while j + 8 <= n {
+        let mut acc: [f64; 8] = r[base + j..base + j + 8].try_into().unwrap();
+        let mut p = 0; // off(k)
+        for k in 0..i {
+            let x = r[p + i];
+            let rk: &[f64; 8] = r[p + j..p + j + 8].try_into().unwrap();
+            for c in 0..8 {
+                acc[c] -= x * rk[c];
+            }
+            p += n - k - 1;
+        }
+        r[base + j..base + j + 8].copy_from_slice(&acc);
+        j += 8;
+    }
+    while j < n {
+        let w = (n - j).min(4);
+        let mut acc = [0.0f64; 4];
+        acc[..w].copy_from_slice(&r[base + j..base + j + w]);
+        let mut p = 0;
+        for k in 0..i {
+            let x = r[p + i];
+            for c in 0..w {
+                acc[c] -= x * r[p + j + c];
+            }
+            p += n - k - 1;
+        }
+        r[base + j..base + j + w].copy_from_slice(&acc[..w]);
+        j += w;
+    }
+}
+
+/// Row `i` of the product `R[i][i+1..] · R⁻¹[i+1.., ..]` for the packed
+/// upper triangular `r` that holds `R` in its rows `≤ i` and the inverse in
+/// the rows below: `sc[j] = Σ_{k=i+1..=j} R[i][k] R⁻¹[k][j]`, `j > i`,
+/// four columns at a time (ascending `k`, as the row-by-row update).
+fn inv_row_tile(r: &[f64], n: usize, i: usize, sc: &mut [f64]) {
+    let off = |k: usize| (2 * n - k - 1) * k / 2;
+    let ri = &r[off(i) + i..off(i) + n];
+    let mut j = i + 1;
+    while j + 3 < n {
+        let mut acc = [0.0f64; 4];
+        // R⁻¹[k][j] is at off(k) + j; off(k + 1) = off(k) + n - k - 1
+        let mut p = off(i + 1) + j;
+        let mut step = n - i - 2;
+        for &x in &ri[1..=j - i] {
+            let rk: &[f64; 4] = r[p..p + 4].try_into().unwrap();
+            for c in 0..4 {
+                acc[c] += x * rk[c];
+            }
+            p += step;
+            step -= 1;
+        }
+        // k = j+1..j+3 reach only the columns right of k
+        for t in 1..4 {
+            let x = ri[j + t - i];
+            for c in t..4 {
+                acc[c] += x * r[p + c];
+            }
+            p += step;
+            step = step.saturating_sub(1);
+        }
+        sc[j..j + 4].copy_from_slice(&acc);
+        j += 4;
+    }
+    for jj in j..n {
+        let mut acc = 0.0;
+        let mut p = off(i + 1) + jj;
+        let mut step = n - i - 2;
+        for &x in &ri[1..=jj - i] {
+            acc += x * r[p];
+            p += step;
+            step = step.saturating_sub(1);
+        }
+        sc[jj] = acc;
+    }
+}
+
+/// Rows `rows` (up to four; padded by repeating the last) of `M = A R⁻¹`
+/// for the packed upper triangular inverse factor `r`, two columns at a
+/// time (DAQP's `daqp_rinv_product_block`): four rows share each load of
+/// `r`, and the sums stay in registers. The terms are added in the order
+/// of the row-by-row update (ascending `k`), so the results are the same.
+fn rinv_product_tile(r: &[f64], a: &[f64], mm: &mut [f64], n: usize, rows: &[usize]) {
+    let off = |i: usize| (2 * n - i - 1) * i / 2;
+    let pick = |q: usize| rows[q.min(rows.len() - 1)];
+    let (r0, r1, r2, r3) = (pick(0), pick(1), pick(2), pick(3));
+    let a0 = &a[r0 * n..(r0 + 1) * n];
+    let a1 = &a[r1 * n..(r1 + 1) * n];
+    let a2 = &a[r2 * n..(r2 + 1) * n];
+    let a3 = &a[r3 * n..(r3 + 1) * n];
+    let mut out = [[0.0f64; 2]; 4];
+    let mut j = 0;
+    while j + 1 < n {
+        let mut acc = [[0.0f64; 2]; 4];
+        // R[k][j] is at off(k) + j; off(k + 1) = off(k) + n - k - 1
+        let mut p = j;
+        let mut step = n - 1;
+        let it = a0[..=j].iter().zip(&a1[..=j]).zip(&a2[..=j]).zip(&a3[..=j]);
+        for (((&b0, &b1), &b2), &b3) in it {
+            let rk: &[f64; 2] = r[p..p + 2].try_into().unwrap();
+            p += step;
+            step -= 1;
+            let b = [b0, b1, b2, b3];
+            for q in 0..4 {
+                acc[q][0] += b[q] * rk[0];
+                acc[q][1] += b[q] * rk[1];
+            }
+        }
+        let d = r[off(j + 1) + j + 1];
+        let last = [a0[j + 1], a1[j + 1], a2[j + 1], a3[j + 1]];
+        for q in 0..4 {
+            out[q] = [acc[q][0], acc[q][1] + last[q] * d];
+        }
+        for (q, &row) in rows.iter().enumerate() {
+            mm[row * n + j] = out[q][0];
+            mm[row * n + j + 1] = out[q][1];
+        }
+        j += 2;
+    }
+    if j < n {
+        // The last column, odd n
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        let mut p = j;
+        for k in 0..=j {
+            let x = r[p];
+            p += n - k - 1;
+            s0 += a0[k] * x;
+            s1 += a1[k] * x;
+            s2 += a2[k] * x;
+            s3 += a3[k] * x;
+        }
+        let sums = [s0, s1, s2, s3];
+        for (q, &row) in rows.iter().enumerate() {
+            mm[row * n + j] = sums[q];
+        }
+    }
+}
+
 /// Scale row `mr` of `M` (squared norm `nrm2`) to unit length, or mark it as
 /// a zero row; keeps the working-set marks of `sense` (a row that was zero
 /// starts afresh).
@@ -879,13 +1025,158 @@ impl Daqp {
         }
     }
 
-    /// A new workspace with `settings` that keeps the buffers of `old`
-    /// that are expensive to allocate (no problem data is kept).
-    pub(crate) fn recycle(settings: Settings, old: Daqp) -> Self {
-        Self {
-            small_u: old.small_u,
-            ..Self::new(settings)
+    /// Back to the state of `Daqp::new(settings)` in place, keeping the
+    /// allocations: every buffer starts empty, as in a new solver. (The
+    /// pattern names every field, so that a new one is not forgotten.)
+    pub(crate) fn recycle(&mut self, settings: Settings) {
+        let Daqp {
+            settings: st,
+            n,
+            m,
+            v_zero,
+            ill_conditioned,
+            pending_activate,
+            ready,
+            fval,
+            reuse_ind,
+            n_active,
+            sing_ind,
+            noise_floor,
+            stats,
+            gram_hand,
+            gram_full,
+            solves_since_matrices,
+            prox_eps,
+            small_u: _,
+            rinv_small,
+            m_valid,
+            reuse_miss,
+            nz_stale,
+            h_ident,
+            last_iterations,
+            hmax,
+            n_soft,
+            n_soft_l1,
+            products,
+            products_on,
+            a,
+            bu,
+            bl,
+            rinv,
+            mm,
+            mext,
+            scaling,
+            v,
+            dupper,
+            dlower,
+            sense,
+            x,
+            u,
+            lam,
+            lam_star,
+            mu,
+            l,
+            d,
+            xldl,
+            zldl,
+            scratch,
+            scratch2,
+            ws,
+            block_rm,
+            block_cand,
+            rb_ids,
+            rb_tail,
+            ws_mark,
+            gram,
+            gram_slot,
+            gram_owner,
+            rinv_prev,
+            gen_rows,
+            a_nz,
+            r_dirty,
+            row_dirty,
+            rext,
+            hh,
+            f,
+            xold,
+            pd,
+            phd,
+            soft,
+            soft_w,
+        } = self;
+        *st = settings;
+        (*n, *m, *reuse_ind, *n_active, *gram_hand) = (0, 0, 0, 0, 0);
+        (
+            *solves_since_matrices,
+            *last_iterations,
+            *n_soft,
+            *n_soft_l1,
+        ) = (0, 0, 0, 0);
+        *sing_ind = NONE;
+        *reuse_miss = 0;
+        (*fval, *prox_eps, *hmax) = (0.0, 0.0, 0.0);
+        *stats = Stats::default();
+        *products = None;
+        for b in [
+            v_zero,
+            ill_conditioned,
+            pending_activate,
+            ready,
+            noise_floor,
+            gram_full,
+            rinv_small,
+            m_valid,
+            nz_stale,
+            h_ident,
+            products_on,
+        ] {
+            *b = false;
         }
+        // Buffers (only their allocations are kept)
+        a.clear();
+        bu.clear();
+        bl.clear();
+        rinv.clear();
+        mm.clear();
+        mext.clear();
+        scaling.clear();
+        v.clear();
+        dupper.clear();
+        dlower.clear();
+        sense.clear();
+        x.clear();
+        u.clear();
+        lam.clear();
+        lam_star.clear();
+        mu.clear();
+        l.clear();
+        d.clear();
+        xldl.clear();
+        zldl.clear();
+        scratch.clear();
+        scratch2.clear();
+        ws.clear();
+        block_rm.clear();
+        block_cand.clear();
+        rb_ids.clear();
+        rb_tail.clear();
+        ws_mark.clear();
+        gram.clear();
+        gram_slot.clear();
+        gram_owner.clear();
+        rinv_prev.clear();
+        gen_rows.clear();
+        a_nz.clear();
+        r_dirty.clear();
+        row_dirty.clear();
+        rext.clear();
+        hh.clear();
+        f.clear();
+        xold.clear();
+        pd.clear();
+        phd.clear();
+        soft.clear();
+        soft_w.clear();
     }
 
     pub fn n(&self) -> usize {
@@ -1552,7 +1843,39 @@ impl Daqp {
                 }
                 let (mut min_piv, mut max_piv) = (f64::INFINITY, 0.0f64);
                 let mut ok = true;
+                // A dense H: left-looking rows in register tiles
+                // ([`chol_row_tile`]), the same sums in the same order.
+                let dense = n >= 8 && {
+                    let nz: usize = (0..n)
+                        .map(|i| {
+                            h[i * n + i..(i + 1) * n]
+                                .iter()
+                                .filter(|&&x| x != 0.0)
+                                .count()
+                        })
+                        .sum();
+                    4 * nz >= 3 * arsum(n)
+                };
                 for i in 0..n {
+                    if dense {
+                        chol_row_tile(r, n, i);
+                        let tail = &mut r[off(i) + i..off(i) + n];
+                        let piv = tail[0];
+                        if piv.is_nan() || piv <= zero_tol {
+                            ok = false;
+                            break;
+                        }
+                        min_piv = min_piv.min(piv);
+                        max_piv = max_piv.max(piv);
+                        let piv = piv.sqrt();
+                        tail[0] = piv;
+                        let inv = 1.0 / piv;
+                        for x in tail[1..].iter_mut() {
+                            *x *= inv;
+                        }
+                        self.rext[i] = n - 1;
+                        continue;
+                    }
                     let tail = &mut r[off(i) + i..];
                     let piv = tail[0];
                     if piv.is_nan() || piv <= zero_tol {
@@ -1624,7 +1947,24 @@ impl Daqp {
         } else {
             // Invert R in place (upper triangular, row by row from the bottom):
             // Rinv[i][i] = 1/R[i][i]; Rinv[i][j] = -(sum_{k=i+1..=j} R[i][k] Rinv[k][j]) / R[i][i]
+            // A dense R: register tiles ([`inv_row_tile`]).
+            let dense = n >= 8 && {
+                let fill: usize = (0..n).map(|k| self.rext[k] + 1 - k).sum();
+                4 * fill >= 3 * arsum(n)
+            };
             for i in (0..n).rev() {
+                if dense {
+                    let sc = &mut self.scratch[..n];
+                    inv_row_tile(r, n, i, sc);
+                    let ri = &mut r[off(i) + i..off(i) + n];
+                    let inv = 1.0 / ri[0];
+                    ri[0] = inv;
+                    for j in i + 1..n {
+                        ri[j - i] = -sc[j] * inv;
+                    }
+                    self.rext[i] = n - 1;
+                    continue;
+                }
                 let (cur, below) = r.split_at_mut(off(i) + n);
                 let ri = &mut cur[off(i) + i..]; // R[i][i..n]
                 let inv = 1.0 / ri[0];
@@ -1699,6 +2039,12 @@ impl Daqp {
         // a row of the inverse factor that it uses has changed.
         let mut kept = 0usize;
         self.gen_rows.clear();
+        // A dense inverse factor: the rows of A with many nonzeros are
+        // formed four at a time ([`rinv_product_tile`]) after the loop.
+        let tile = !small && n >= 8 && {
+            let fill: usize = (0..n).map(|k| self.rext[k] + 1 - k).sum();
+            4 * fill >= 3 * arsum(n)
+        };
         for row in 0..m {
             if detect_a
                 && !self.row_dirty[row]
@@ -1763,6 +2109,10 @@ impl Daqp {
                     continue;
                 }
             } else {
+                if tile && 2 * ar.iter().filter(|&&x| x != 0.0).count() > n {
+                    self.gen_rows.push(row);
+                    continue;
+                }
                 mr.fill(0.0);
                 for k in 0..n {
                     let ak = ar[k];
@@ -1781,6 +2131,15 @@ impl Daqp {
                 zero_tol,
             );
             self.mext[row] = last_nonzero(mr);
+        }
+        if tile {
+            for rows in self.gen_rows.chunks(4) {
+                rinv_product_tile(r, &self.a, &mut self.mm, n, rows);
+            }
+            for &row in &self.gen_rows {
+                let mr = &self.mm[row * n..(row + 1) * n];
+                self.scaling[row] = dot(mr, mr);
+            }
         }
         for &row in &self.gen_rows {
             let mr = &mut self.mm[row * n..(row + 1) * n];
@@ -3671,6 +4030,36 @@ mod tests {
 
     /// An identity H takes the shortcut; switching between it and other
     /// Hessians in updates gives the solutions of fresh setups.
+    /// A recycled solver (used, with soft rows and a cached M Mᵀ) is the
+    /// same as a new one, but for its allocations.
+    #[test]
+    fn recycled_solver_is_a_new_one() {
+        let mut seed = 5;
+        for n in [6, 24] {
+            let m = 2 * n;
+            let mut h = vec![0.0; n * n];
+            for i in 0..n {
+                h[i * n + i] = 2.0 + rnd(&mut seed);
+            }
+            let a: Vec<f64> = (0..m * n).map(|_| rnd(&mut seed)).collect();
+            let f: Vec<f64> = (0..n).map(|_| rnd(&mut seed)).collect();
+            let bu = vec![0.2; m];
+            let bl = vec![-0.2; m];
+            let mut d = Daqp::new(Settings::default());
+            d.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+            d.set_soft(&vec![0.5; m]);
+            assert!(d.solve().is_solved());
+            d.precompute_gram();
+            let settings = Settings {
+                primal_tol: 1e-7,
+                ..Settings::default()
+            };
+            d.recycle(settings.clone());
+            d.small_u = None; // the one buffer that is kept as it is
+            assert_eq!(format!("{d:?}"), format!("{:?}", Daqp::new(settings)));
+        }
+    }
+
     /// Change detection across regimes: H changes every step for a while
     /// (detection backs off, then retries every 16 updates), then stays
     /// constant with only some rows of A changing (rows of M are kept),

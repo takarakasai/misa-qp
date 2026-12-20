@@ -66,6 +66,12 @@ multistage solver (N=64: ~110 µs vs ~500 µs), and 1.5–2.4× faster when `A`,
 fixed matrices 7.5 µs vs 14.5 µs warm, cold solves within ~10%; condensed
 MPC N=64 501 µs vs 708 µs warm.
 
+Cold solves (a new `DenseQp` per problem) on random dense QPs: n=10 3.3 µs
+vs 3.7 µs for C DAQP, n=40 56 µs vs 64 µs, n=160 2.0 ms (block exchanges)
+vs 2.6 ms for the C++ ElastiQP. A dropped `DenseQp` leaves its allocations
+to the next one created on the same thread (up to 4 MB of matrix data), so a
+workspace per solve does not pay for allocating its buffers.
+
 ## License
 
 Apache-2.0 (see `LICENSE`). The `daqp` module is a port of DAQP, MIT license,

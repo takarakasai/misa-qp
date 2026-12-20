@@ -33,8 +33,14 @@ fn rows_negated(ai: &[f64], mi: usize, n: usize, i: usize, j: usize) -> bool {
 /// Pairs of inequality rows that are negations of each other (`a x ≤ u`,
 /// `−a x ≤ l'`): `partner[i] = j` and `partner[j] = i`, `NONE` if unpaired.
 /// Zero rows stay unpaired.
-fn find_pairs(ai: &[f64], mi: usize, n: usize, partner: &mut Vec<usize>) {
-    find_pairs_by(mi, n, |i, c| ai[c * mi + i], partner);
+fn find_pairs(
+    ai: &[f64],
+    mi: usize,
+    n: usize,
+    partner: &mut Vec<usize>,
+    keys: &mut Vec<(u64, bool, usize)>,
+) {
+    find_pairs_by(mi, n, |i, c| ai[c * mi + i], partner, keys);
 }
 
 /// [`find_pairs`] for rows given by `get(row, column)`.
@@ -43,40 +49,55 @@ pub(crate) fn find_pairs_by(
     n: usize,
     get: impl Fn(usize, usize) -> f64,
     partner: &mut Vec<usize>,
+    keys: &mut Vec<(u64, bool, usize)>,
 ) {
     partner.clear();
     partner.resize(mi, NONE);
-    // Sign-normalised hash of each row: a row and its negation collide.
-    let mut keys: Vec<(u64, bool, usize)> = Vec::with_capacity(mi);
+    // A cheap sign-normalised key from the first and last nonzero of each
+    // row (a row and its negation share it): (key, leading entry positive,
+    // row). Rows whose keys collide are told apart by a hash of the whole
+    // row when there are more than a few of them, then compared exactly.
+    let abs_bits = |v: f64| v.to_bits() & !(1u64 << 63);
+    let mix = |h: u64, x: u64| (h ^ x).wrapping_mul(0x0100_0000_01b3);
+    keys.clear();
     for i in 0..mi {
         let Some(c0) = (0..n).find(|&c| get(i, c) != 0.0) else {
-            continue;
+            continue; // zero rows stay unpaired
         };
-        let pos = get(i, c0) > 0.0;
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for c in c0..n {
-            let v = get(i, c);
-            let v = if v == 0.0 {
-                0.0
-            } else if pos {
-                v
-            } else {
-                -v
-            };
-            h = (h ^ v.to_bits()).wrapping_mul(0x0100_0000_01b3);
+        let c1 = (c0..n).rev().find(|&c| get(i, c) != 0.0).unwrap_or(c0);
+        let v0 = get(i, c0);
+        let mut h = mix(0xcbf2_9ce4_8422_2325, c0 as u64);
+        h = mix(h, abs_bits(v0));
+        h = mix(h, c1 as u64);
+        h = mix(h, abs_bits(get(i, c1)));
+        keys.push((h, v0 > 0.0, i));
+    }
+    if keys.len() <= 32 {
+        // Few rows: all pairs of keys (no sort), in the order of the runs
+        // below (negative rows by index, each with the first free positive
+        // row by index).
+        for a in 0..keys.len() {
+            let (h, pos, i) = keys[a];
+            if pos {
+                continue;
+            }
+            for &(hj, posj, j) in keys.iter() {
+                if hj == h && posj && partner[j] == NONE && (0..n).all(|c| get(i, c) == -get(j, c))
+                {
+                    partner[i] = j;
+                    partner[j] = i;
+                    break;
+                }
+            }
         }
-        keys.push((h, pos, i));
+        return;
     }
     keys.sort_unstable();
-    let mut s = 0;
-    while s < keys.len() {
-        let mut e = s + 1;
-        while e < keys.len() && keys[e].0 == keys[s].0 {
-            e += 1;
-        }
-        // Within a run the rows with a negative leading entry come first.
-        let split = (s..e).find(|&k| keys[k].1).unwrap_or(e);
-        let (neg, pos) = keys[s..e].split_at(split - s);
+    // Pairs a row with a negative leading entry with one with a positive
+    // one, among rows of equal keys (negative ones first in the slice).
+    let pair_run = |run: &[(u64, bool, usize)], partner: &mut Vec<usize>| {
+        let split = run.iter().position(|k| k.1).unwrap_or(run.len());
+        let (neg, pos) = run.split_at(split);
         for &(_, _, i) in neg {
             for &(_, _, j) in pos {
                 if partner[j] == NONE && (0..n).all(|c| get(i, c) == -get(j, c)) {
@@ -84,6 +105,44 @@ pub(crate) fn find_pairs_by(
                     partner[j] = i;
                     break;
                 }
+            }
+        }
+    };
+    let mut s = 0;
+    while s < keys.len() {
+        let mut e = s + 1;
+        while e < keys.len() && keys[e].0 == keys[s].0 {
+            e += 1;
+        }
+        if e - s <= 4 {
+            pair_run(&keys[s..e], partner);
+        } else {
+            // Many equal keys: the whole sign-normalised row decides.
+            for k in &mut keys[s..e] {
+                let (i, pos) = (k.2, k.1);
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for c in 0..n {
+                    let v = get(i, c);
+                    let v = if v == 0.0 {
+                        0.0
+                    } else if pos {
+                        v
+                    } else {
+                        -v
+                    };
+                    h = mix(h, v.to_bits());
+                }
+                k.0 = h;
+            }
+            keys[s..e].sort_unstable();
+            let mut a = s;
+            while a < e {
+                let mut b = a + 1;
+                while b < e && keys[b].0 == keys[a].0 {
+                    b += 1;
+                }
+                pair_run(&keys[a..b], partner);
+                a = b;
             }
         }
         s = e;
@@ -163,9 +222,15 @@ pub struct Timing {
 /// After a solve that did not end [`Exit::Optimal`], the next call starts
 /// cold. Use one workspace per problem sequence; call [`DenseQp::clear`]
 /// when the meaning of the rows changes while the dimensions stay.
-#[derive(Clone, Debug, Default)]
+///
+/// A dropped workspace leaves its allocations to the next one created on
+/// the same thread, so that a new workspace per solve (a cold solve) does
+/// not pay for allocating its buffers.
+#[derive(Clone, Debug)]
 pub struct DenseQp {
-    solver: Daqp,
+    /// Always set, except while the workspace is dropped (boxed: a
+    /// workspace is moved around in one piece by `new` and `drop`).
+    solver: Option<Box<Daqp>>,
     h: Vec<f64>,
     a: Vec<f64>,
     ae_cm: Vec<f64>,
@@ -184,6 +249,7 @@ pub struct DenseQp {
     /// Multipliers in the caller's rows (`me + mi`).
     lam_out: Vec<f64>,
     partner: Vec<usize>,
+    pair_keys: Vec<(u64, bool, usize)>,
     no_pairing: bool,
     /// Whether `upper` / `lower` were built with pairing on.
     paired_mode: bool,
@@ -196,20 +262,98 @@ pub struct DenseQp {
     failed: bool,
 }
 
+thread_local! {
+    /// The allocations of the latest dropped workspace of this thread.
+    static SPARE: std::cell::Cell<Option<DenseQp>> = const { std::cell::Cell::new(None) };
+}
+
+/// Workspaces holding more than this (bytes of matrix data) are not kept.
+const SPARE_MAX_BYTES: usize = 1 << 22;
+
+impl Default for DenseQp {
+    fn default() -> Self {
+        Self::new(Settings::default())
+    }
+}
+
+impl Drop for DenseQp {
+    fn drop(&mut self) {
+        let bytes = 8 * (self.a.capacity() + self.h.capacity() + self.ai_cm.capacity());
+        if bytes == 0 || bytes > SPARE_MAX_BYTES {
+            return;
+        }
+        // (No thread-local storage while the thread exits: nothing kept.)
+        let _ = SPARE.try_with(|spare| {
+            let cur = spare.take();
+            if cur.is_some() {
+                spare.set(cur);
+                return;
+            }
+            let this = std::mem::replace(self, Self::empty(None));
+            spare.set(Some(this));
+        });
+    }
+}
+
 impl DenseQp {
     pub fn new(settings: Settings) -> Self {
+        let spare = SPARE.try_with(|spare| spare.take()).ok().flatten();
+        match spare {
+            Some(mut ws) => {
+                ws.reset(settings);
+                ws.no_pairing = false;
+                ws.matrices_fixed = false;
+                ws.stage_shift = None;
+                ws
+            }
+            None => Self::empty(Some(Box::new(Daqp::new(settings)))),
+        }
+    }
+
+    fn sv(&self) -> &Daqp {
+        self.solver.as_ref().expect("solver")
+    }
+
+    fn sv_mut(&mut self) -> &mut Daqp {
+        self.solver.as_mut().expect("solver")
+    }
+
+    fn empty(solver: Option<Box<Daqp>>) -> Self {
         Self {
-            solver: Daqp::new(settings),
-            ..Default::default()
+            solver,
+            h: Vec::new(),
+            a: Vec::new(),
+            ae_cm: Vec::new(),
+            ai_cm: Vec::new(),
+            f: Vec::new(),
+            bu: Vec::new(),
+            bl: Vec::new(),
+            lam: Vec::new(),
+            shift_ids: Vec::new(),
+            shift_lower: Vec::new(),
+            upper: Vec::new(),
+            lower: Vec::new(),
+            lam_out: Vec::new(),
+            partner: Vec::new(),
+            pair_keys: Vec::new(),
+            no_pairing: false,
+            paired_mode: false,
+            me: 0,
+            mi: 0,
+            matrices_fixed: false,
+            stage_shift: None,
+            timing: Timing::default(),
+            warm: false,
+            failed: false,
         }
     }
 
     /// Settings of the solver, applied from the next solve on.
     pub fn settings(&self) -> &Settings {
-        &self.solver.settings
+        &self.sv().settings
     }
     pub fn settings_mut(&mut self) -> &mut Settings {
-        &mut self.solver.settings
+        &mut self.sv_mut().settings
     }
 
     /// Promise that `H` and the constraint matrices are the same on every
@@ -258,15 +402,43 @@ impl DenseQp {
     /// Forget the problem (the next solve starts cold). Settings, the fixed
     /// matrices promise and the stage layout are kept.
     pub fn clear(&mut self) {
-        let settings = self.solver.settings.clone();
-        let old = std::mem::take(&mut self.solver);
-        *self = Self {
-            solver: Daqp::recycle(settings, old),
-            matrices_fixed: self.matrices_fixed,
-            stage_shift: self.stage_shift,
-            no_pairing: self.no_pairing,
-            ..Default::default()
-        };
+        let settings = self.sv().settings.clone();
+        self.reset(settings);
+    }
+
+    /// Back to the state of a new workspace with `settings`, keeping the
+    /// promises and the stage layout and the allocations.
+    fn reset(&mut self, settings: Settings) {
+        self.sv_mut().recycle(settings);
+        for v in [
+            &mut self.h,
+            &mut self.a,
+            &mut self.ae_cm,
+            &mut self.ai_cm,
+            &mut self.f,
+            &mut self.bu,
+            &mut self.bl,
+            &mut self.lam,
+            &mut self.lam_out,
+        ] {
+            v.clear();
+        }
+        for v in [
+            &mut self.shift_ids,
+            &mut self.upper,
+            &mut self.lower,
+            &mut self.partner,
+        ] {
+            v.clear();
+        }
+        self.shift_lower.clear();
+        self.pair_keys.clear();
+        self.paired_mode = false;
+        self.me = 0;
+        self.mi = 0;
+        self.timing = Timing::default();
+        self.warm = false;
+        self.failed = false;
     }
 
     /// Solve the next problem of the sequence, hot-started from the
@@ -287,11 +459,11 @@ impl DenseQp {
         }
         let t0 = Instant::now();
         let fixed = self.matrices_fixed;
-        let dims_same = self.solver.is_ready()
-            && self.solver.n() == n
+        let dims_same = self.sv().is_ready()
+            && self.sv().n() == n
             && self.me == me
             && self.mi == mi
-            && self.upper.len() + me == self.solver.m();
+            && self.upper.len() + me == self.sv().m();
         // The matrices are compared in the caller's (column-major) layout;
         // only a changed one is copied into the row-major A = [Ae; Ai].
         // With the promise that they are fixed, they are not looked at again.
@@ -321,21 +493,32 @@ impl DenseQp {
             if !still_valid {
                 let mut partner = std::mem::take(&mut self.partner);
                 if pairing {
-                    find_pairs(p.ai, mi, n, &mut partner);
+                    find_pairs(p.ai, mi, n, &mut partner, &mut self.pair_keys);
                 } else {
                     partner.clear();
                     partner.resize(mi, NONE);
                 }
-                let (old_u, old_l) = (self.upper.clone(), self.lower.clone());
-                self.upper.clear();
-                self.lower.clear();
+                // Rebuilt in place, compared with the old rows on the way
+                let mut r = 0;
+                let mut changed = false;
                 for (k, &j) in partner.iter().enumerate() {
                     if j == NONE || k < j {
-                        self.upper.push(k);
-                        self.lower.push(j);
+                        if r < self.upper.len() {
+                            changed |= self.upper[r] != k || self.lower[r] != j;
+                            self.upper[r] = k;
+                            self.lower[r] = j;
+                        } else {
+                            changed = true;
+                            self.upper.push(k);
+                            self.lower.push(j);
+                        }
+                        r += 1;
                     }
                 }
-                structure_changed |= old_u != self.upper || old_l != self.lower;
+                changed |= r != self.upper.len();
+                self.upper.truncate(r);
+                self.lower.truncate(r);
+                structure_changed |= changed;
                 self.paired_mode = pairing;
                 self.partner = partner;
             }
@@ -363,10 +546,10 @@ impl DenseQp {
             }
         }
         if !reused || ai_changed {
-            for j in 0..n {
-                let col = &self.ai_cm[j * mi..(j + 1) * mi];
-                for (r, &src) in self.upper.iter().enumerate() {
-                    self.a[(me + r) * n + j] = col[src];
+            for (r, &src) in self.upper.iter().enumerate() {
+                let row = &mut self.a[(me + r) * n..(me + r + 1) * n];
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x = self.ai_cm[j * mi + src];
                 }
             }
         }
@@ -382,9 +565,9 @@ impl DenseQp {
             self.h.extend_from_slice(p.h);
         }
         self.f.copy_from_slice(p.c);
-        let conversion_ns = t0.elapsed().as_nanos() as u64;
         let t1 = Instant::now();
-        let st = &mut self.solver;
+        let conversion_ns = t1.duration_since(t0).as_nanos() as u64;
+        let st: &mut Daqp = self.solver.as_mut().expect("solver");
         let res = if a_changed && !all_finite(&self.a) {
             Err(Exit::NonConvex)
         } else if !reused {
@@ -420,8 +603,8 @@ impl DenseQp {
             }
             st.set_working_set(ids, lower);
         }
-        let update_ns = t1.elapsed().as_nanos() as u64;
         let t2 = Instant::now();
+        let update_ns = t2.duration_since(t1).as_nanos() as u64;
         let exit = match res {
             Ok(()) => st.solve(),
             Err(e) => e,
@@ -454,7 +637,7 @@ impl DenseQp {
 
     /// Primal solution of the latest solve (valid if it was solved).
     pub fn x(&self) -> &[f64] {
-        self.solver.x()
+        self.sv().x()
     }
     /// Multipliers of the equality rows of the latest solved problem.
     pub fn lambda_eq(&self) -> &[f64] {
@@ -465,7 +648,7 @@ impl DenseQp {
         &self.lam_out[self.me..self.me + self.mi]
     }
     pub fn stats(&self) -> Stats {
-        self.solver.stats()
+        self.sv().stats()
     }
     pub fn timing(&self) -> Timing {
         self.timing
@@ -476,6 +659,6 @@ impl DenseQp {
     }
     /// The underlying solver (working set, settings, ...).
     pub fn solver(&self) -> &Daqp {
-        &self.solver
+        self.sv()
     }
 }
