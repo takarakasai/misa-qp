@@ -23,6 +23,15 @@
 //! set can be moved one stage forward between calls, as the horizon moves
 //! in MPC ([`ShiftMode`]).
 //!
+//! The stage structure is also used inside the LDP solver
+//! ([`DaqpOcp::structured`]): the products `M u` and `M_Wᵀ λ` run as
+//! recursions over the stages (`O(N)` instead of `O(m·N)`), and a moved
+//! working set is factorised by a Kalman filter over the stages (`M_W M_Wᵀ`
+//! is the covariance of the constraint rows driven by white `v`), with
+//! about `nx` operations per entry of the factors instead of the `|W|` of
+//! a dense factorisation. Both are used where they are expected to be
+//! faster (long horizons); the iterations are the same.
+//!
 //! Self-contained like [`crate::daqp`]: plain slices, matrices in
 //! column-major order (nalgebra's layout).
 //!
@@ -32,7 +41,7 @@
 
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
-use crate::daqp::{Daqp, Exit, Settings, Stats, same_bits};
+use crate::daqp::{Daqp, Dims, Exit, FactorRows, Settings, Stats, same_bits, with_dims};
 
 const BIG: f64 = 1e30;
 /// `gnz`: no single nonzero / all zero.
@@ -132,6 +141,15 @@ pub struct DaqpOcp {
     /// Compute all of `M Mᵀ` once the matrices have stayed the same for one
     /// call (`m²` numbers); otherwise its columns are cached lazily.
     pub full_gram: bool,
+    /// Use the stage structure of `M` in the LDP solver: products `M u`
+    /// and `M_Wᵀ λ` by recursions over the stages, and a moved working set
+    /// factorised by a Riccati (Kalman filter) recursion instead of a
+    /// dense LDLᵀ (where that is expected to be faster, once the matrices
+    /// have stayed the same for one call).
+    pub structured: bool,
+    /// Tests: take the recursion whenever it applies.
+    #[cfg(test)]
+    force_structured: bool,
     pub ldp: Daqp,
     n_st: usize,
     nx: usize,
@@ -168,6 +186,15 @@ pub struct DaqpOcp {
     psi2: Vec<f64>,
     // Kind of each constraint row (bound on one state or input?)
     row_kind: Vec<RowKind>,
+    // g Φ(k, j+1) of every row (m × N·nx, block j < k of a row of stage
+    // k), formed once the matrices have stayed the same for one call; the
+    // moved Φ blocks while forming it; the recursion of `structured`
+    mx: Vec<f64>,
+    mx_valid: bool,
+    xi: Vec<f64>,
+    xi2: Vec<f64>,
+    kf: KalmanScratch,
+    tmp_pairs: Vec<(usize, bool)>,
     tmp_h: Vec<f64>,
     tmp_ru: Vec<f64>,
     tmp_ws: Vec<(usize, bool)>,
@@ -209,6 +236,9 @@ impl DaqpOcp {
         Self {
             shift: ShiftMode::Auto,
             full_gram: true,
+            structured: true,
+            #[cfg(test)]
+            force_structured: false,
             ldp: Daqp::new(settings),
             n_st: 0,
             nx: 0,
@@ -237,6 +267,12 @@ impl DaqpOcp {
             psi: Vec::new(),
             psi2: Vec::new(),
             row_kind: Vec::new(),
+            mx: Vec::new(),
+            mx_valid: false,
+            xi: Vec::new(),
+            xi2: Vec::new(),
+            kf: KalmanScratch::default(),
+            tmp_pairs: Vec::new(),
             tmp_h: Vec::new(),
             tmp_ru: Vec::new(),
             tmp_ws: Vec::new(),
@@ -325,6 +361,7 @@ impl DaqpOcp {
                 return Err(Exit::NonConvex);
             }
             self.same_matrices = 0;
+            self.mx_valid = false;
             if let Err(e) = self.factor(stages) {
                 self.ready = false;
                 return Err(e);
@@ -363,6 +400,9 @@ impl DaqpOcp {
             self.prev_ws.clear();
             return Err(e);
         }
+        if self.structured && !self.ldp.uses_products() {
+            self.fill_products();
+        }
         if self.full_gram && self.same_matrices >= 1 {
             self.ldp.precompute_gram();
         }
@@ -376,14 +416,55 @@ impl DaqpOcp {
             let mut lower = std::mem::take(&mut self.tmp_lower);
             ids.clear();
             lower.clear();
-            for &(id, lo) in &self.prev_ws {
-                let (mv, kept) = self.shift_map(id);
-                for r in [mv, kept].into_iter().flatten() {
-                    ids.push(r);
-                    lower.push(lo);
+            // `mx` once the matrices have stayed the same for one call;
+            // with new matrices, carried columns instead
+            let fixed = self.same_matrices >= 1;
+            let structured = self.structured && self.structured_pays(self.prev_ws.len(), fixed);
+            if structured {
+                // Stage by stage, as the recursion goes
+                let mut pairs = std::mem::take(&mut self.tmp_pairs);
+                pairs.clear();
+                for &(id, lo) in &self.prev_ws {
+                    let (mv, kept) = self.shift_map(id);
+                    for r in [mv, kept].into_iter().flatten() {
+                        pairs.push((r, lo));
+                    }
+                }
+                pairs.sort_unstable();
+                ids.extend(pairs.iter().map(|p| p.0));
+                lower.extend(pairs.iter().map(|p| p.1));
+                self.tmp_pairs = pairs;
+            } else {
+                for &(id, lo) in &self.prev_ws {
+                    let (mv, kept) = self.shift_map(id);
+                    for r in [mv, kept].into_iter().flatten() {
+                        ids.push(r);
+                        lower.push(lo);
+                    }
                 }
             }
-            self.ldp.rebuild_working_set(&ids, &lower);
+            let done = structured && {
+                if fixed && !self.mx_valid {
+                    self.build_mx();
+                }
+                let parts = StageParts {
+                    nv: self.nv,
+                    ld: self.n_st * self.nx,
+                    goff: &self.goff,
+                    acl: &self.acl,
+                    blt: &self.blt,
+                    gm: &self.gm,
+                    gnz: &self.gnz,
+                    mm: &self.mm,
+                    mx: if fixed { &self.mx } else { &[] },
+                };
+                let ldp = &mut self.ldp;
+                let kf = &mut self.kf;
+                with_dims!(self.nx, self.nu, d => parts.rebuild(d, kf, ldp, &ids, &lower))
+            };
+            if !done {
+                self.ldp.rebuild_working_set(&ids, &lower);
+            }
             self.tmp_ids = ids;
             self.tmp_lower = lower;
         }
@@ -513,7 +594,55 @@ impl DaqpOcp {
         self.ul.resize(n_st * nu, 0.0);
         self.prev_ws.clear();
         self.use_shift = true;
+        self.mx_valid = false;
         self.ldp = Daqp::new(self.ldp.settings.clone());
+    }
+
+    /// Hand the structure of `M` to the LDP solver, for `M u` and
+    /// `M_Wᵀ λ` by recursions over the stages.
+    fn fill_products(&mut self) {
+        let (nx, nu, nv) = (self.nx, self.nu, self.nv);
+        let sp = self.ldp.products_mut();
+        sp.nx = nx;
+        sp.nu = nu;
+        sp.goff.clear();
+        sp.goff.extend_from_slice(&self.goff);
+        sp.a.clear();
+        sp.a.extend_from_slice(&self.acl);
+        sp.bt.clear();
+        sp.bt.extend_from_slice(&self.blt);
+        sp.g.clear();
+        sp.g.extend_from_slice(&self.gm[..self.m * nx]);
+        sp.h.clear();
+        for k in 0..self.n_st {
+            for r in self.goff[k]..self.goff[k + 1] {
+                sp.h.extend_from_slice(&self.mm[r * nv + k * nu..r * nv + (k + 1) * nu]);
+            }
+        }
+        self.ldp.use_products(true);
+    }
+
+    /// Whether the recursion of [`StageRows`] is expected to factorise a
+    /// working set of about `r` rows faster than the dense alternative
+    /// (operation counts weighted as measured: the dense loops run at fewer
+    /// instructions per operation). With `fixed` matrices that is a dense
+    /// LDLᵀ from the cached `M Mᵀ` and the recursion uses `mx`; otherwise
+    /// it is adding the rows one at a time (no `M Mᵀ` yet) and the
+    /// recursion carries its columns through the stages.
+    fn structured_pays(&self, r: usize, fixed: bool) -> bool {
+        #[cfg(test)]
+        if self.force_structured {
+            return true;
+        }
+        let (n, nx, nz) = (self.n_st as f64, self.nx as f64, (self.nx + self.nu) as f64);
+        let (r, nv) = (r as f64, self.nv as f64);
+        let mut dense = 4.0 * r * r * r / 6.0 + 15.0 * r * r;
+        let mut rec = n * (nx * nx * nx + nx * nx * nz) + 3.0 * r * nz * nz + 2.0 * r * r * nx;
+        if !fixed {
+            dense += r * r * nv;
+            rec += r * n * nx * nx / 2.0;
+        }
+        3.0 * rec < dense
     }
 
     /// Where constraint `id` goes when the horizon moves one stage: stage
@@ -815,6 +944,74 @@ impl DaqpOcp {
         self.psi2 = psi2;
     }
 
+    /// `mx`: g Φ(k, j+1) for every row (stage k) and j < k, from
+    /// Ξ_k = [Φ(k, 1) … Φ(k, k)] moved on as Ξ_{k+1} = [(A + B K)_k Ξ_k, I].
+    #[inline(never)]
+    fn build_mx(&mut self) {
+        let (n_st, nx) = (self.n_st, self.nx);
+        let ld = n_st * nx;
+        self.mx.clear();
+        self.mx.resize(self.m * ld, 0.0);
+        let mut xi = std::mem::take(&mut self.xi);
+        let mut xi2 = std::mem::take(&mut self.xi2);
+        xi.clear();
+        xi.resize(nx * ld, 0.0);
+        xi2.clear();
+        xi2.resize(nx * ld, 0.0);
+        for k in 1..n_st {
+            let w = k * nx;
+            let wp = w - nx;
+            let acl = &self.acl[(k - 1) * nx * nx..k * nx * nx];
+            for i in 0..nx {
+                let out = &mut xi2[i * ld..i * ld + w];
+                let ar = &acl[i * nx..(i + 1) * nx];
+                let (o, rest) = out.split_at_mut(wp);
+                if wp > 0 {
+                    o.copy_from_slice(&xi[..wp]);
+                    for x in o.iter_mut() {
+                        *x *= ar[0];
+                    }
+                    for t in 1..nx {
+                        let at = ar[t];
+                        for (x, &p) in o.iter_mut().zip(&xi[t * ld..t * ld + wp]) {
+                            *x += at * p;
+                        }
+                    }
+                }
+                rest.fill(0.0);
+                rest[i] = 1.0;
+            }
+            std::mem::swap(&mut xi, &mut xi2);
+            for r in self.goff[k]..self.goff[k + 1] {
+                let out = &mut self.mx[r * ld..r * ld + w];
+                match self.gnz[r] {
+                    NONE => {
+                        let g = &self.gm[r * nx..(r + 1) * nx];
+                        for (x, &p) in out.iter_mut().zip(&xi[..w]) {
+                            *x = g[0] * p;
+                        }
+                        for t in 1..nx {
+                            let gt = g[t];
+                            for (x, &p) in out.iter_mut().zip(&xi[t * ld..t * ld + w]) {
+                                *x += gt * p;
+                            }
+                        }
+                    }
+                    ZERO_G => out.fill(0.0),
+                    t => {
+                        let gt = self.gm[r * nx + t];
+                        for (x, &p) in out.iter_mut().zip(&xi[t * ld..t * ld + w]) {
+                            *x = gt * p;
+                        }
+                    }
+                }
+            }
+        }
+        self.xi = xi;
+        self.xi2 = xi2;
+        self.mx_valid = true;
+    }
+
     /// Riccati pass over the vectors (feed-forward k_k), the LQR rollout
     /// from x0 and the LDP bounds.
     #[inline(never)]
@@ -982,6 +1179,409 @@ impl DaqpOcp {
             std::mem::swap(&mut dx, &mut dxn);
         }
         self.tmp_dx = buf;
+    }
+}
+
+/// Scratch of [`StageRows`].
+#[derive(Clone, Debug, Default)]
+struct KalmanScratch {
+    /// Covariance of z = [Δx_k; v_k] given the rows accepted so far, and
+    /// that of Δx_k at the start of the stage
+    p: Vec<f64>,
+    sigma: Vec<f64>,
+    tmp: Vec<f64>,
+    /// Current stage, first accepted row of it, rows accepted
+    stage: usize,
+    first: usize,
+    n_acc: usize,
+    /// Per accepted row: offset of its stage in a row of `mx`, pivot, and
+    /// (A + B K, B L⁻ᵀ) P c / D (set when its stage is left)
+    off: Vec<usize>,
+    dq: Vec<f64>,
+    tau: Vec<f64>,
+    /// P c / D of the accepted rows of the current stage
+    w: Vec<f64>,
+    /// Without `mx`: Cov(Δx_k, e_q) / D_q of the accepted rows q of earlier
+    /// stages, carried to the current stage (nx rows with stride `cap`),
+    /// and the next one
+    y: Vec<f64>,
+    y2: Vec<f64>,
+    cap: usize,
+    /// The row last computed: c, P c and the pivot
+    c: Vec<f64>,
+    s: Vec<f64>,
+    d: f64,
+}
+
+/// The data of [`StageRows`] apart from the sizes and the scratch.
+struct StageParts<'a> {
+    nv: usize,
+    ld: usize,
+    goff: &'a [usize],
+    acl: &'a [f64],
+    blt: &'a [f64],
+    gm: &'a [f64],
+    gnz: &'a [usize],
+    mm: &'a [f64],
+    mx: &'a [f64],
+}
+
+impl StageParts<'_> {
+    /// [`Daqp::rebuild_working_set_with`] with [`StageRows`]; whether it
+    /// was done.
+    fn rebuild<D: Dims>(
+        &self,
+        dims: D,
+        kf: &mut KalmanScratch,
+        ldp: &mut Daqp,
+        ids: &[usize],
+        lower: &[bool],
+    ) -> bool {
+        let mut rows = StageRows {
+            dims,
+            nv: self.nv,
+            ld: self.ld,
+            goff: self.goff,
+            acl: self.acl,
+            blt: self.blt,
+            gm: self.gm,
+            gnz: self.gnz,
+            mm: self.mm,
+            mx: self.mx,
+            kf,
+        };
+        rows.start();
+        ldp.rebuild_working_set_with(ids, lower, &mut rows)
+            .is_some()
+    }
+}
+
+/// LDLᵀ factors of `M_W M_Wᵀ` for a working set ordered by stage, by a
+/// Kalman filter over the stages. A row of `M` of stage k is
+/// `y = gᵀ Δx_k + hᵀ v_k` with Δx_0 = 0 and
+/// Δx_{k+1} = (A + B K)_k Δx_k + (B L⁻ᵀ)_k v_k, so `M_W M_Wᵀ` is the
+/// covariance of these outputs for white v, and its LDLᵀ factors are those
+/// of the innovations: `D_r` the variance of the innovation e_r of row r,
+/// `L_rq = Cov(y_r, e_q) / D_q`. With z = [Δx_k; v_k] and P its covariance
+/// given the earlier rows, `D_r = cᵀ P c` (c = [g; h]) and Cov(z, e_q) is
+/// P c_q at row q, carried to later stages by the closed loop. So for q of
+/// an earlier stage `L_rq = gᵀ Φ(k_r, k_q + 1) τ_q` (τ_q = Cov(Δx, e_q) /
+/// D_q just after stage k_q), from the stored `gᵀ Φ` (`mx`): `nx`
+/// operations per entry of `L` instead of the `|W|` of a dense
+/// factorisation. Without `mx` (matrices that change), the τ_q are carried
+/// through the closed loop instead, all side by side, once per stage
+/// (`nx²` operations per row and stage).
+struct StageRows<'a, D: Dims> {
+    dims: D,
+    nv: usize,
+    ld: usize,
+    goff: &'a [usize],
+    acl: &'a [f64],
+    blt: &'a [f64],
+    gm: &'a [f64],
+    gnz: &'a [usize],
+    mm: &'a [f64],
+    mx: &'a [f64],
+    kf: &'a mut KalmanScratch,
+}
+
+/// `l[q] = scale · (mx[off[q]..][..NX] · tau[q])`, unrolled.
+#[inline(always)]
+fn earlier_entries<const NX: usize>(
+    l: &mut [f64],
+    mx: &[f64],
+    off: &[usize],
+    tau: &[f64],
+    scale: f64,
+) {
+    let n = l.len();
+    let (off, tau) = (&off[..n], &tau[..n * NX]);
+    for (q, lq) in l.iter_mut().enumerate() {
+        let o = off[q];
+        let m: &[f64; NX] = mx[o..o + NX].try_into().unwrap();
+        let t: &[f64; NX] = tau[q * NX..(q + 1) * NX].try_into().unwrap();
+        let mut acc = m[0] * t[0];
+        for i in 1..NX {
+            acc += m[i] * t[i];
+        }
+        *lq = scale * acc;
+    }
+}
+
+fn earlier_entries_dyn(
+    nx: usize,
+    l: &mut [f64],
+    mx: &[f64],
+    off: &[usize],
+    tau: &[f64],
+    scale: f64,
+) {
+    match nx {
+        1 => earlier_entries::<1>(l, mx, off, tau, scale),
+        2 => earlier_entries::<2>(l, mx, off, tau, scale),
+        3 => earlier_entries::<3>(l, mx, off, tau, scale),
+        4 => earlier_entries::<4>(l, mx, off, tau, scale),
+        5 => earlier_entries::<5>(l, mx, off, tau, scale),
+        6 => earlier_entries::<6>(l, mx, off, tau, scale),
+        8 => earlier_entries::<8>(l, mx, off, tau, scale),
+        12 => earlier_entries::<12>(l, mx, off, tau, scale),
+        _ => {
+            for ((lq, &o), t) in l.iter_mut().zip(off).zip(tau.chunks_exact(nx)) {
+                *lq = scale * sdot_acc(0.0, &mx[o..o + nx], t);
+            }
+        }
+    }
+}
+
+impl<D: Dims> StageRows<'_, D> {
+    fn start(&mut self) {
+        let (nx, nu) = (self.dims.nx(), self.dims.nu());
+        let nz = nx + nu;
+        let kf = &mut *self.kf;
+        kf.sigma.clear();
+        kf.sigma.resize(nx * nx, 0.0);
+        kf.tmp.resize(nx * nx, 0.0);
+        kf.p.clear();
+        kf.p.resize(nz * nz, 0.0);
+        for i in nx..nz {
+            kf.p[i * nz + i] = 1.0;
+        }
+        kf.c.resize(nz, 0.0);
+        kf.s.resize(nz, 0.0);
+        kf.stage = 0;
+        kf.first = 0;
+        kf.n_acc = 0;
+        kf.off.clear();
+        kf.dq.clear();
+        kf.tau.clear();
+        kf.w.clear();
+        if self.mx.is_empty() {
+            kf.cap = self.nv + 1;
+            kf.y.resize(nx * kf.cap, 0.0);
+            kf.y2.resize(nx * kf.cap, 0.0);
+        }
+    }
+
+    /// Move the filter on to stage `k`: τ_q = [A + B K, B L⁻ᵀ] P c_q / D_q
+    /// for the rows q of the stage left, Σ ← (A + B K) Σ (A + B K)ᵀ +
+    /// (B L⁻ᵀ)(B L⁻ᵀ)ᵀ − Σ_q D_q τ_q τ_qᵀ, P = blockdiag(Σ, I).
+    #[inline(always)]
+    fn advance(&mut self, k: usize) {
+        if self.kf.stage >= k {
+            return;
+        }
+        let (nx, nu) = (self.dims.nx(), self.dims.nu());
+        let nz = nx + nu;
+        let KalmanScratch {
+            p,
+            sigma,
+            tmp,
+            stage,
+            first,
+            n_acc,
+            dq,
+            tau,
+            w,
+            y,
+            y2,
+            cap,
+            ..
+        } = &mut *self.kf;
+        let carry = self.mx.is_empty();
+        let cap = *cap;
+        let sigma = &mut sigma[..nx * nx];
+        let tmp = &mut tmp[..nx * nx];
+        while *stage < k {
+            let t = *stage;
+            let acl = &self.acl[t * nx * nx..(t + 1) * nx * nx];
+            let blt = &self.blt[t * nu * nx..(t + 1) * nu * nx];
+            let (f0, na) = (*first, *n_acc);
+            tau.resize(na * nx, 0.0);
+            let new_tau = &mut tau[f0 * nx..na * nx];
+            let new_d = &dq[f0..na];
+            for (tq, wq) in new_tau.chunks_exact_mut(nx).zip(w.chunks_exact(nz)) {
+                let (wx, wv) = wq.split_at(nx);
+                for (i, (ti, ar)) in tq.iter_mut().zip(acl.chunks_exact(nx)).enumerate() {
+                    let mut acc = sdot_acc(0.0, ar, wx);
+                    for (j, &wj) in wv.iter().enumerate() {
+                        acc += blt[j * nx + i] * wj;
+                    }
+                    *ti = acc;
+                }
+            }
+            if carry {
+                // y ← [(A + B K) y, τ of the rows of stage t]
+                if f0 > 0 {
+                    for i in 0..nx {
+                        let ar = &acl[i * nx..(i + 1) * nx];
+                        let out = &mut y2[i * cap..i * cap + f0];
+                        let a0 = ar[0];
+                        for (o, &v) in out.iter_mut().zip(&y[..f0]) {
+                            *o = a0 * v;
+                        }
+                        for j in 1..nx {
+                            let aj = ar[j];
+                            for (o, &v) in out.iter_mut().zip(&y[j * cap..j * cap + f0]) {
+                                *o += aj * v;
+                            }
+                        }
+                    }
+                }
+                for (q, tq) in (f0..na).zip(new_tau.chunks_exact(nx)) {
+                    for i in 0..nx {
+                        y2[i * cap + q] = tq[i];
+                    }
+                }
+                std::mem::swap(y, y2);
+            }
+            // tmp row j = Σ · (row j of A + B K), i.e. ((A + B K) Σ)ᵀ
+            for (tj, aj) in tmp.chunks_exact_mut(nx).zip(acl.chunks_exact(nx)) {
+                for (x, si) in tj.iter_mut().zip(sigma.chunks_exact(nx)) {
+                    *x = sdot_acc(0.0, si, aj);
+                }
+            }
+            for i in 0..nx {
+                let ai = &acl[i * nx..(i + 1) * nx];
+                for j in 0..=i {
+                    let mut v = sdot_acc(0.0, ai, &tmp[j * nx..(j + 1) * nx]);
+                    for b in 0..nu {
+                        v += blt[b * nx + i] * blt[b * nx + j];
+                    }
+                    for (tq, &d) in new_tau.chunks_exact(nx).zip(new_d) {
+                        v -= d * tq[i] * tq[j];
+                    }
+                    sigma[i * nx + j] = v;
+                    sigma[j * nx + i] = v;
+                }
+            }
+            *stage += 1;
+            *first = na;
+            w.clear();
+        }
+        let p = &mut p[..nz * nz];
+        for (i, pr) in p.chunks_exact_mut(nz).enumerate() {
+            if i < nx {
+                pr[..nx].copy_from_slice(&sigma[i * nx..(i + 1) * nx]);
+                pr[nx..].fill(0.0);
+            } else {
+                pr.fill(0.0);
+                pr[i] = 1.0;
+            }
+        }
+    }
+}
+
+impl<D: Dims> FactorRows for StageRows<'_, D> {
+    fn row(&mut self, id: usize, scale: f64, l: &mut [f64]) -> f64 {
+        let (nx, nu) = (self.dims.nx(), self.dims.nu());
+        let nz = nx + nu;
+        let mut k = self.kf.stage;
+        while self.goff[k + 1] <= id {
+            k += 1;
+        }
+        self.advance(k);
+        let KalmanScratch {
+            p,
+            first,
+            n_acc,
+            off,
+            tau,
+            w,
+            c,
+            s,
+            d,
+            y,
+            cap,
+            ..
+        } = &mut *self.kf;
+        debug_assert_eq!(l.len(), *n_acc);
+        let c = &mut c[..nz];
+        let s = &mut s[..nz];
+        let p = &p[..nz * nz];
+        let g = &self.gm[id * nx..(id + 1) * nx];
+        for (cv, &gv) in c[..nx].iter_mut().zip(g) {
+            *cv = scale * gv;
+        }
+        let h = &self.mm[id * self.nv + k * nu..id * self.nv + (k + 1) * nu];
+        for (cv, &hv) in c[nx..].iter_mut().zip(h) {
+            *cv = scale * hv;
+        }
+        let mut dd = 0.0;
+        for ((si, pr), &ci) in s.iter_mut().zip(p.chunks_exact(nz)).zip(c.iter()) {
+            let v = sdot_acc(0.0, pr, c);
+            *si = v;
+            dd += ci * v;
+        }
+        *d = dd;
+        // Rows of earlier stages: g Φ τ; of this stage: c · P c_q / D_q
+        let f0 = *first;
+        if self.mx.is_empty() {
+            // (scale g)ᵀ y
+            let cap = *cap;
+            let out = &mut l[..f0];
+            match self.gnz[id] {
+                NONE => {
+                    let c0 = scale * g[0];
+                    for (o, &v) in out.iter_mut().zip(&y[..f0]) {
+                        *o = c0 * v;
+                    }
+                    for t in 1..nx {
+                        let ct = scale * g[t];
+                        for (o, &v) in out.iter_mut().zip(&y[t * cap..t * cap + f0]) {
+                            *o += ct * v;
+                        }
+                    }
+                }
+                ZERO_G => out.fill(0.0),
+                t => {
+                    let ct = scale * g[t];
+                    for (o, &v) in out.iter_mut().zip(&y[t * cap..t * cap + f0]) {
+                        *o = ct * v;
+                    }
+                }
+            }
+        } else {
+            earlier_entries_dyn(
+                nx,
+                &mut l[..f0],
+                &self.mx[id * self.ld..(id + 1) * self.ld],
+                off,
+                tau,
+                scale,
+            );
+        }
+        for (lq, wq) in l[f0..].iter_mut().zip(w.chunks_exact(nz)) {
+            *lq = sdot_acc(0.0, c, wq);
+        }
+        dd
+    }
+
+    fn accept(&mut self) {
+        let nz = self.dims.nx() + self.dims.nu();
+        let stage = self.kf.stage;
+        let KalmanScratch {
+            p,
+            off,
+            dq,
+            w,
+            s,
+            d,
+            n_acc,
+            ..
+        } = &mut *self.kf;
+        let s = &s[..nz];
+        let p = &mut p[..nz * nz];
+        let d = *d;
+        for (pr, &si) in p.chunks_exact_mut(nz).zip(s) {
+            let si = si / d;
+            w.push(si);
+            for (pij, &sj) in pr.iter_mut().zip(s) {
+                *pij -= si * sj;
+            }
+        }
+        off.push(stage * self.dims.nx());
+        dq.push(d);
+        *n_acc += 1;
     }
 }
 
@@ -1359,5 +1959,117 @@ mod tests_structure {
             }
         }
         assert!(solved >= 30, "{solved}");
+    }
+    /// The recursion of `structured` gives the factors of the dense
+    /// factorisation, and the solves the same iterations and solutions,
+    /// for fixed and changing matrices and sizes with fixed and run-time
+    /// dimensions.
+    #[test]
+    fn structured_matches_dense() {
+        let mut seed = 23;
+        for (nx, nu, n) in [(4, 2, 40), (3, 1, 30), (5, 2, 36), (2, 3, 28)] {
+            for ltv in [false, true] {
+                let mut a = DaqpOcp {
+                    force_structured: true,
+                    ..Default::default()
+                };
+                let mut b = DaqpOcp {
+                    structured: false,
+                    ..Default::default()
+                };
+                let mut compared = 0;
+                let fixed = stages(n, nx, nu, &mut seed);
+                let mut solved = 0;
+                for tick in 0..10 {
+                    let st = if ltv {
+                        stages(n, nx, nu, &mut seed)
+                    } else {
+                        stages(n, nx, nu, &mut 99)
+                    };
+                    let st = if ltv { st } else { fixed_copy(&fixed, &st) };
+                    let views: Vec<Stage> = st.iter().map(view).collect();
+                    let x0: Vec<f64> = (0..nx).map(|_| 0.4 * rnd(&mut seed)).collect();
+                    let (ra, rb) = (a.update(&x0, &views), b.update(&x0, &views));
+                    assert_eq!(ra.is_ok(), rb.is_ok());
+                    if ra.is_err() {
+                        continue;
+                    }
+                    // Factors of the warm start (structured or dense)
+                    let (wa, la, da) = a.ldp.factors();
+                    let (wb, lb, db) = b.ldp.factors();
+                    if wa.len() == wb.len() {
+                        let mut sa: Vec<usize> = wa.to_vec();
+                        let mut sb: Vec<usize> = wb.to_vec();
+                        sa.sort_unstable();
+                        sb.sort_unstable();
+                        assert_eq!(sa, sb, "{nx} {nu} {ltv} tick {tick}");
+                        if wa == wb && !wa.is_empty() {
+                            compared += 1;
+                            for (x, y) in la.iter().zip(lb).chain(da.iter().zip(db)) {
+                                assert!((x - y).abs() <= 1e-9 * (1.0 + y.abs()), "{x} vs {y}");
+                            }
+                        }
+                    }
+                    let (ea, eb) = (a.solve(), b.solve());
+                    assert_eq!(ea.is_solved(), eb.is_solved());
+                    if ea.is_solved() {
+                        solved += 1;
+                        assert_eq!(a.stats().iterations, b.stats().iterations);
+                        for (x, y) in a.controls().iter().zip(b.controls()) {
+                            assert!((x - y).abs() < 1e-9, "{x} vs {y}");
+                        }
+                    }
+                }
+                assert!(solved >= 5, "{nx} {nu} {ltv}: {solved}");
+                assert!(compared >= 3, "{nx} {nu} {ltv}: {compared}");
+            }
+        }
+    }
+
+    /// Stages with the matrices of `fixed` and the vectors of `st`.
+    fn fixed_copy(fixed: &[Owned], st: &[Owned]) -> Vec<Owned> {
+        fixed
+            .iter()
+            .zip(st)
+            .map(|(f, s)| Owned {
+                a: f.a.clone(),
+                b: f.b.clone(),
+                bias: s.bias.clone(),
+                qm: f.qm.clone(),
+                rm: f.rm.clone(),
+                sm: f.sm.clone(),
+                q: s.q.clone(),
+                r: s.r.clone(),
+                c: f.c.clone(),
+                d: f.d.clone(),
+                lo: f.lo.clone(),
+                up: f.up.clone(),
+            })
+            .collect()
+    }
+
+    /// The recursive products `M_Wᵀ λ` and `M u` match the dense ones.
+    #[test]
+    fn stage_products_match_dense() {
+        let mut seed = 5;
+        for (nx, nu, n) in [(4, 2, 12), (5, 3, 9), (2, 1, 15)] {
+            let st = stages(n, nx, nu, &mut seed);
+            let views: Vec<Stage> = st.iter().map(view).collect();
+            let x0: Vec<f64> = (0..nx).map(|_| 0.5 * rnd(&mut seed)).collect();
+            let mut s = DaqpOcp::default();
+            s.update(&x0, &views).unwrap();
+            assert!(s.ldp.uses_products());
+            // Rows of all stages, in no particular order
+            let ids: Vec<usize> = (0..s.m()).rev().step_by(3).collect();
+            let lower: Vec<bool> = ids.iter().map(|i| i % 2 == 0).collect();
+            s.ldp.set_working_set(&ids, &lower);
+            let na = s.ldp.working_set().len();
+            assert!(na > n / 2, "{na}");
+            let lam: Vec<f64> = (0..na).map(|_| rnd(&mut seed)).collect();
+            let (u1, u2, mu1, mu2) = s.ldp.products_check(&lam);
+            for (x, y) in u1.iter().zip(&u2).chain(mu1.iter().zip(&mu2)) {
+                assert!((x - y).abs() < 1e-12, "{x} vs {y}");
+            }
+        }
     }
 }

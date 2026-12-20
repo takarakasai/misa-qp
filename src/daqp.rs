@@ -399,6 +399,265 @@ impl Exit {
     }
 }
 
+/// Rows of the LDLᵀ factors of `M_W M_Wᵀ` from a caller that knows the
+/// structure of `M` ([`Daqp::rebuild_working_set_with`]).
+pub(crate) trait FactorRows {
+    /// Row of `L` of constraint `id` (whose row of the normalised `M` is
+    /// the caller's row times `scale`) against the rows accepted so far,
+    /// into `l` (one entry per accepted row); returns its pivot.
+    fn row(&mut self, id: usize, scale: f64, l: &mut [f64]) -> f64;
+    /// The row last computed enters the working set.
+    fn accept(&mut self);
+}
+
+/// Structure of `M` for products by recursions over stages (an OCP,
+/// [`crate::ocp`]): row r (stage k) of the unnormalised `M` is
+/// `g_rᵀ Δx_k + h_rᵀ x_k` with x = [x_0; …; x_{N−1}] the LDP variable in
+/// blocks of `nu`, Δx_0 = 0 and Δx_{k+1} = A_k Δx_k + B_k x_k.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StageProducts {
+    pub nx: usize,
+    pub nu: usize,
+    /// First row of each stage (N + 1 entries)
+    pub goff: Vec<usize>,
+    /// A_k (nx × nx, row-major) and B_kᵀ (nu × nx, row-major) per stage
+    pub a: Vec<f64>,
+    pub bt: Vec<f64>,
+    /// g (m × nx) and h (m × nu) of every row
+    pub g: Vec<f64>,
+    pub h: Vec<f64>,
+    dx: Vec<f64>,
+    dx2: Vec<f64>,
+    pi: Vec<f64>,
+    pi2: Vec<f64>,
+    gl: Vec<f64>,
+}
+
+impl StageProducts {
+    /// `u = −M_Wᵀ λ` for the normalised `M` (row r times `scaling[r]`):
+    /// π_N = 0, π_k = Aᵀ_k π_{k+1} + Σ_{r ∈ W, stage k} λ_r s_r g_r,
+    /// u_k = −(Σ λ_r s_r h_r + B_kᵀ π_{k+1}).
+    fn primal(&mut self, ws: &[usize], lam: &[f64], scaling: &[f64], u: &mut [f64]) {
+        with_dims!(self.nx, self.nu, d => self.primal_d(d, ws, lam, scaling, u))
+    }
+
+    #[inline(always)]
+    fn primal_d<D: Dims>(
+        &mut self,
+        d: D,
+        ws: &[usize],
+        lam: &[f64],
+        scaling: &[f64],
+        u: &mut [f64],
+    ) {
+        let (nx, nu) = (d.nx(), d.nu());
+        let n_st = self.goff.len() - 1;
+        u.fill(0.0);
+        // Σ λ s g per stage
+        self.gl.clear();
+        self.gl.resize(n_st * nx, 0.0);
+        let mut k_hint = 0;
+        for (&id, &l) in ws.iter().zip(lam) {
+            let k = self.stage_of(id, &mut k_hint);
+            let c = l * scaling[id];
+            let gl = &mut self.gl[k * nx..(k + 1) * nx];
+            let g = &self.g[id * nx..(id + 1) * nx];
+            for i in 0..nx {
+                gl[i] += c * g[i];
+            }
+            let uk = &mut u[k * nu..(k + 1) * nu];
+            let h = &self.h[id * nu..(id + 1) * nu];
+            for i in 0..nu {
+                uk[i] -= c * h[i];
+            }
+        }
+        self.pi.clear();
+        self.pi.resize(nx, 0.0);
+        self.pi2.resize(nx, 0.0);
+        let (pi, pi2) = (&mut self.pi[..nx], &mut self.pi2[..nx]);
+        for k in (0..n_st).rev() {
+            // u_k −= Bᵀ π_{k+1}
+            let bt = &self.bt[k * nu * nx..(k + 1) * nu * nx];
+            let uk = &mut u[k * nu..(k + 1) * nu];
+            for j in 0..nu {
+                let br = &bt[j * nx..(j + 1) * nx];
+                let mut acc = 0.0;
+                for i in 0..nx {
+                    acc += br[i] * pi[i];
+                }
+                uk[j] -= acc;
+            }
+            // π_k = Aᵀ π_{k+1} + gl_k
+            let a = &self.a[k * nx * nx..(k + 1) * nx * nx];
+            pi2.copy_from_slice(&self.gl[k * nx..(k + 1) * nx]);
+            for t in 0..nx {
+                let ar = &a[t * nx..(t + 1) * nx];
+                let p = pi[t];
+                for i in 0..nx {
+                    pi2[i] += ar[i] * p;
+                }
+            }
+            pi.copy_from_slice(pi2);
+        }
+    }
+
+    /// `mu = M u` for the normalised `M`, by a forward pass.
+    fn mu(&mut self, u: &[f64], scaling: &[f64], mu: &mut [f64]) {
+        with_dims!(self.nx, self.nu, d => self.mu_d(d, u, scaling, mu))
+    }
+
+    #[inline(always)]
+    fn mu_d<D: Dims>(&mut self, d: D, u: &[f64], scaling: &[f64], mu: &mut [f64]) {
+        let (nx, nu) = (d.nx(), d.nu());
+        let n_st = self.goff.len() - 1;
+        self.dx.clear();
+        self.dx.resize(nx, 0.0);
+        self.dx2.resize(nx, 0.0);
+        let (dx, dx2) = (&mut self.dx[..nx], &mut self.dx2[..nx]);
+        for k in 0..n_st {
+            let uk = &u[k * nu..(k + 1) * nu];
+            let (r0, r1) = (self.goff[k], self.goff[k + 1]);
+            let g = &self.g[r0 * nx..r1 * nx];
+            let h = &self.h[r0 * nu..r1 * nu];
+            for ((o, (gr, hr)), &s) in mu[r0..r1]
+                .iter_mut()
+                .zip(g.chunks_exact(nx).zip(h.chunks_exact(nu)))
+                .zip(&scaling[r0..r1])
+            {
+                let mut acc = 0.0;
+                for i in 0..nx {
+                    acc += gr[i] * dx[i];
+                }
+                for i in 0..nu {
+                    acc += hr[i] * uk[i];
+                }
+                *o = s * acc;
+            }
+            if k + 1 < n_st {
+                let a = &self.a[k * nx * nx..(k + 1) * nx * nx];
+                let bt = &self.bt[k * nu * nx..(k + 1) * nu * nx];
+                for i in 0..nx {
+                    let ar = &a[i * nx..(i + 1) * nx];
+                    let mut acc = 0.0;
+                    for t in 0..nx {
+                        acc += ar[t] * dx[t];
+                    }
+                    for j in 0..nu {
+                        acc += bt[j * nx + i] * uk[j];
+                    }
+                    dx2[i] = acc;
+                }
+                dx.copy_from_slice(dx2);
+            }
+        }
+    }
+
+    /// Operations of one [`StageProducts::primal`] and one
+    /// [`StageProducts::mu`] with `na` rows in the working set.
+    fn cost(&self, na: usize) -> usize {
+        let (nx, nz) = (self.nx, self.nx + self.nu);
+        let n_st = self.goff.len() - 1;
+        let m = self.goff[n_st];
+        2 * n_st * nx * nz + (m + na) * nz
+    }
+
+    /// Stage of row `id` (`hint`: a stage at or before it, for rows that
+    /// come in order; searched otherwise).
+    #[inline]
+    fn stage_of(&self, id: usize, hint: &mut usize) -> usize {
+        let mut k = *hint;
+        if self.goff[k] > id {
+            k = self.goff.partition_point(|&o| o <= id) - 1;
+        }
+        while self.goff[k + 1] <= id {
+            k += 1;
+        }
+        *hint = k;
+        k
+    }
+}
+
+/// Numbers of states and inputs, fixed at compile time for common sizes
+/// (so that short loops over them unroll) or at run time.
+pub(crate) trait Dims: Copy {
+    fn nx(&self) -> usize;
+    fn nu(&self) -> usize;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fixed<const NX: usize, const NU: usize>;
+
+impl<const NX: usize, const NU: usize> Dims for Fixed<NX, NU> {
+    #[inline(always)]
+    fn nx(&self) -> usize {
+        NX
+    }
+    #[inline(always)]
+    fn nu(&self) -> usize {
+        NU
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Runtime(pub usize, pub usize);
+
+impl Dims for Runtime {
+    #[inline(always)]
+    fn nx(&self) -> usize {
+        self.0
+    }
+    #[inline(always)]
+    fn nu(&self) -> usize {
+        self.1
+    }
+}
+
+/// `body` with `d` a [`Fixed`] for common numbers of states and inputs, a
+/// [`Runtime`] otherwise.
+macro_rules! with_dims {
+    ($nx:expr, $nu:expr, $d:ident => $body:expr) => {
+        match ($nx, $nu) {
+            (2, 1) => {
+                let $d = $crate::daqp::Fixed::<2, 1>;
+                $body
+            }
+            (3, 1) => {
+                let $d = $crate::daqp::Fixed::<3, 1>;
+                $body
+            }
+            (4, 1) => {
+                let $d = $crate::daqp::Fixed::<4, 1>;
+                $body
+            }
+            (4, 2) => {
+                let $d = $crate::daqp::Fixed::<4, 2>;
+                $body
+            }
+            (6, 2) => {
+                let $d = $crate::daqp::Fixed::<6, 2>;
+                $body
+            }
+            (6, 3) => {
+                let $d = $crate::daqp::Fixed::<6, 3>;
+                $body
+            }
+            (8, 4) => {
+                let $d = $crate::daqp::Fixed::<8, 4>;
+                $body
+            }
+            (12, 4) => {
+                let $d = $crate::daqp::Fixed::<12, 4>;
+                $body
+            }
+            (nx_, nu_) => {
+                let $d = $crate::daqp::Runtime(nx_, nu_);
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_dims;
+
 /// Counters of the latest solve.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stats {
@@ -515,6 +774,10 @@ pub struct Daqp {
     soft_w: Vec<f64>,
     n_soft: usize,
     n_soft_l1: usize,
+    /// Structure of M for the products M u and M_Wᵀ λ (OCP), used while
+    /// `products_on`
+    products: Option<StageProducts>,
+    products_on: bool,
 }
 
 impl Daqp {
@@ -566,6 +829,64 @@ impl Daqp {
                 lam
             };
         }
+    }
+
+    /// Structure of `M` for products by recursion, to be filled by
+    /// [`crate::ocp`] for its `M` and switched on with
+    /// [`Daqp::use_products`] (off again after [`Daqp::setup`] and
+    /// [`Daqp::update_matrices`]).
+    pub(crate) fn products_mut(&mut self) -> &mut StageProducts {
+        self.products.get_or_insert_with(StageProducts::default)
+    }
+
+    pub(crate) fn use_products(&mut self, on: bool) {
+        self.products_on = on && self.products.is_some();
+    }
+
+    pub(crate) fn uses_products(&self) -> bool {
+        self.products_on
+    }
+
+    /// Working set and its LDLᵀ factors (packed rows of L, D), for tests.
+    #[cfg(test)]
+    pub(crate) fn factors(&self) -> (&[usize], &[f64], &[f64]) {
+        let na = self.n_active;
+        (&self.ws[..na], &self.l[..arsum(na)], &self.d[..na])
+    }
+
+    /// `u = −M_Wᵀ λ` and `M u` by the recursions and densely, for tests.
+    #[cfg(test)]
+    pub(crate) fn products_check(
+        &mut self,
+        lam: &[f64],
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (n, m, na) = (self.n, self.m, self.n_active);
+        let mut u1 = vec![0.0; n];
+        let mut mu1 = vec![0.0; m];
+        let sp = self.products.as_mut().unwrap();
+        sp.primal(&self.ws[..na], &lam[..na], &self.scaling, &mut u1);
+        sp.mu(&u1, &self.scaling, &mut mu1);
+        let mut u2 = vec![0.0; n];
+        let mut mu2 = vec![0.0; m];
+        Self::sub_working_set_rows(&self.mm, n, &self.mext, &self.ws[..na], lam, &mut u2);
+        mat_vec_ext(&self.mm, n, &self.mext, &u2, &mut mu2);
+        (u1, u2, mu1, mu2)
+    }
+
+    /// Whether the recursions of the products are expected to be faster
+    /// (half their operation count, for their shorter loops) than `dense`
+    /// operations.
+    fn products_pay(&self, dense: usize) -> bool {
+        self.products_on
+            && self
+                .products
+                .as_ref()
+                .is_some_and(|sp| 2 * sp.cost(self.n_active) < dense)
+    }
+
+    /// Operations of `u = −M_Wᵀ λ` and `M u` with the dense `M`.
+    fn dense_products_cost(&self) -> usize {
+        (self.m + self.n_active) * self.n / 2
     }
 
     /// Forget the working set (the next solve starts cold); the LDP stays.
@@ -700,6 +1021,76 @@ impl Daqp {
         self.refactor_tail(0, &tail);
         self.rb_tail = tail;
         self.n_active
+    }
+
+    /// As [`Daqp::rebuild_working_set`], with the rows of the LDLᵀ factors
+    /// of `M_W M_Wᵀ` computed by `rows`, which knows the structure of `M`
+    /// (e.g. a Riccati recursion for an OCP), instead of a dense
+    /// factorisation from `M Mᵀ`. The candidates are taken in the order
+    /// given and skipped by the same rules. Returns `None`, with nothing
+    /// changed, if the working set holds equalities or is singular.
+    pub(crate) fn rebuild_working_set_with(
+        &mut self,
+        ids: &[usize],
+        lower: &[bool],
+        rows: &mut impl FactorRows,
+    ) -> Option<usize> {
+        if !self.ready || self.sing_ind != NONE {
+            return None;
+        }
+        if self.ws[..self.n_active]
+            .iter()
+            .any(|&id| self.sense[id] & IMMUTABLE != 0)
+        {
+            return None;
+        }
+        let (n, m) = (self.n, self.m);
+        for i in 0..self.n_active {
+            let id = self.ws[i];
+            self.sense[id] &= !ACTIVE;
+        }
+        self.n_active = 0;
+        self.reuse_ind = 0;
+        let mut cand = std::mem::take(&mut self.rb_ids);
+        cand.clear();
+        for (k, &id) in ids.iter().enumerate() {
+            if id >= m || self.sense[id] & (ACTIVE | ZERO_ROW | IMMUTABLE) != 0 {
+                continue;
+            }
+            self.sense[id] |= ACTIVE;
+            if lower.get(k).copied().unwrap_or(false) {
+                self.sense[id] |= LOWER;
+            } else {
+                self.sense[id] &= !LOWER;
+            }
+            cand.push(id);
+        }
+        let tol = self.settings.pivot_tol;
+        let mut r = 0;
+        for &id in &cand {
+            if r >= n {
+                self.sense[id] &= !ACTIVE;
+                continue;
+            }
+            let base = arsum(r);
+            let dr = rows.row(id, self.scaling[id], &mut self.l[base..base + r]);
+            if dr.is_nan() || dr < tol {
+                self.sense[id] &= !ACTIVE;
+                continue;
+            }
+            rows.accept();
+            self.ws[r] = id;
+            self.d[r] = dr;
+            self.lam[r] = if self.sense[id] & LOWER != 0 {
+                -1.0
+            } else {
+                1.0
+            };
+            r += 1;
+        }
+        self.n_active = r;
+        self.rb_ids = cand;
+        Some(r)
     }
 
     /// Keep the first `p` constraints of the working set (and their rows of
@@ -1001,6 +1392,7 @@ impl Daqp {
     pub fn update_matrices(&mut self, h: &[f64], a: &[f64]) -> Result<(), Exit> {
         let (n, m) = (self.n, self.m);
         self.ready = false;
+        self.products_on = false;
         self.solves_since_matrices = 0;
         self.gram_full = false;
         if !self.gram_owner.is_empty() {
@@ -2048,24 +2440,59 @@ impl Daqp {
             l.copy_within(old..old + rm_ind, new);
             l.copy_within(old + rm_ind + 1..old + i, new + rm_ind);
         }
-        // Algorithm C1 in Gill et al. 1974 for the rank-one update
+        // Algorithm C1 in Gill et al. 1974 for the rank-one update, four
+        // steps (columns) at a time: the parameters of a block come from its
+        // first rows, then each row below takes all of its steps in one
+        // pass (adjacent entries of L, w loaded once). Every entry sees the
+        // same operations in the same order as one step at a time.
         let mut alpha = self.d[rm_ind];
-        let mut old_disp = arsum(rm_ind) + rm_ind;
-        let mut i = rm_ind + 1;
-        for j in 0..n_update {
-            let p = w[j];
-            let dbar = self.d[i] + alpha * p * p;
-            self.d[i - 1] = dbar;
-            let beta = p * alpha / dbar;
-            alpha = self.d[i] * alpha / dbar;
-            old_disp += i;
-            let mut nd = old_disp + j;
-            for r in j + 1..n_update {
-                w[r] -= p * l[nd];
-                l[nd] += beta * w[r];
-                nd += rm_ind + r + 1;
+        let mut j0 = 0;
+        while j0 < n_update {
+            let nb = (n_update - j0).min(4);
+            let mut pb = [0.0; 4];
+            let mut bb = [0.0; 4];
+            for b in 0..nb {
+                let j = j0 + b;
+                let i = rm_ind + 1 + j;
+                let p = w[j];
+                let dbar = self.d[i] + alpha * p * p;
+                self.d[i - 1] = dbar;
+                let beta = p * alpha / dbar;
+                alpha = self.d[i] * alpha / dbar;
+                pb[b] = p;
+                bb[b] = beta;
+                // Rows of the block below step j
+                for r in j + 1..j0 + nb {
+                    let nd = arsum(rm_ind + r) + rm_ind + j;
+                    w[r] -= p * l[nd];
+                    l[nd] += beta * w[r];
+                }
             }
-            i += 1;
+            let mut base = arsum(rm_ind + j0 + nb) + rm_ind + j0;
+            if nb == 4 {
+                for r in j0 + 4..n_update {
+                    let mut wr = w[r];
+                    let lr: &mut [f64; 4] = (&mut l[base..base + 4]).try_into().unwrap();
+                    for b in 0..4 {
+                        wr -= pb[b] * lr[b];
+                        lr[b] += bb[b] * wr;
+                    }
+                    w[r] = wr;
+                    base += rm_ind + r + 1;
+                }
+            } else {
+                for r in j0 + nb..n_update {
+                    let mut wr = w[r];
+                    let lr = &mut l[base..base + nb];
+                    for b in 0..nb {
+                        wr -= pb[b] * lr[b];
+                        lr[b] += bb[b] * wr;
+                    }
+                    w[r] = wr;
+                    base += rm_ind + r + 1;
+                }
+            }
+            j0 += nb;
         }
     }
 
@@ -2174,6 +2601,18 @@ impl Daqp {
     /// u = -M_W' lam_star, fval = ||u||^2.
     fn compute_primal_and_fval(&mut self) {
         let n = self.n;
+        if self.products_pay(self.dense_products_cost()) {
+            let sp = self.products.as_mut().unwrap();
+            let na = self.n_active;
+            sp.primal(
+                &self.ws[..na],
+                &self.lam_star[..na],
+                &self.scaling,
+                &mut self.u,
+            );
+            self.fval = dot(&self.u, &self.u) + self.soft_penalty();
+            return;
+        }
         self.u.fill(0.0);
         Self::sub_working_set_rows(
             &self.mm,
@@ -2206,6 +2645,11 @@ impl Daqp {
     /// mu = M u for all constraints.
     fn compute_mu(&mut self) {
         self.stats.scans += 1;
+        if self.products_pay(self.dense_products_cost()) {
+            let sp = self.products.as_mut().unwrap();
+            sp.mu(&self.u, &self.scaling, &mut self.mu);
+            return;
+        }
         mat_vec_ext(&self.mm, self.n, &self.mext, &self.u, &mut self.mu);
     }
 
@@ -2796,7 +3240,9 @@ impl Daqp {
         let mut best = f64::INFINITY;
         let mut stall = 0;
         let mut optimal = false;
-        let gram = self.gram_on();
+        // With the structure of M, M u by recursion is cheaper than from
+        // the columns of M Mᵀ
+        let gram = self.gram_on() && !self.products_pay(self.m * self.n_active);
         let mut rm = std::mem::take(&mut self.block_rm);
         let mut cand = std::mem::take(&mut self.block_cand);
         for _ in 0..self.settings.block_limit {
