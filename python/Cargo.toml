@@ -1,0 +1,20 @@
+[package]
+name = "misa-qp-python"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 AND MIT"
+description = "Python bindings of misa-qp (DAQP port) for control loops written in Python."
+publish = false
+
+[lib]
+name = "_misa_qp"
+crate-type = ["cdylib"]
+
+[dependencies]
+misa-qp = { path = ".." }
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

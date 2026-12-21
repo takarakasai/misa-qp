@@ -26,3 +26,29 @@ jobs:
         run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Format and clippy
+        working-directory: python
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
+      - name: Build and test
+        working-directory: python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin pytest numpy
+          .venv/bin/maturin develop --release
+          .venv/bin/python -m pytest -q tests

@@ -186,3 +186,30 @@ fn check_dims(
         "the soft rows should be violated in many cases ({violated})"
     );
 }
+
+/// Equalities stay in the working set when soft weights are set right after
+/// `setup` (the first solve used to start without them), and after
+/// `deactivate`.
+#[test]
+fn equalities_hold_after_set_soft_and_deactivate() {
+    // min ½|x|²  s.t.  x0 + x1 = 1 (hard),  x0 ≤ 0.2 (soft, exact L1)
+    let h = [1.0, 0.0, 0.0, 1.0];
+    let f = [0.0, 0.0];
+    let a = [1.0, 1.0, 1.0, 0.0];
+    let bu = [1.0, 0.2];
+    let bl = [1.0, -BIG];
+    let mut d = Daqp::new(Settings::default());
+    d.setup(2, 2, &h, &f, &a, &bu, &bl).unwrap();
+    d.set_soft_weights(&[0.0, 1e-3], &[0.0, 1e3]);
+    assert!(d.solve().is_solved());
+    let x = d.x().to_vec();
+    assert!((x[0] + x[1] - 1.0).abs() < 1e-9, "equality lost: {x:?}");
+    assert!((x[0] - 0.2).abs() < 1e-9, "{x:?}");
+    d.deactivate();
+    assert!(d.solve().is_solved());
+    let x = d.x().to_vec();
+    assert!(
+        (x[0] + x[1] - 1.0).abs() < 1e-9,
+        "equality lost after deactivate: {x:?}"
+    );
+}
