@@ -54,6 +54,11 @@ soft rows) takes 0.61 µs against 0.59 µs for C DAQP (p99 0.70 / 0.65 µs).
 Settings (`misa_qp::Settings`) are DAQP's defaults; `block_patience > 0`
 turns on block exchanges (2 is what misa-wbc uses for `DaqpRsBlock`).
 
+## Python
+
+[`python/`](python/) has PyO3 bindings of the DAQP solver (`misa_qp.Daqp`, hot-started
+across calls, soft constraints) for control loops written in Python; see its README.
+
 ## Performance
 
 Benchmarks (robot-shaped WBC / condensed and uncondensed MPC sequences,

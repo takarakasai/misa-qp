@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "misa-qp"
+version = "0.1.0"
+description = "Python bindings of misa-qp: a Rust port of the DAQP dual active-set QP solver"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 AND MIT" }
+dependencies = ["numpy"]
+
+[tool.maturin]
+module-name = "misa_qp._misa_qp"
+python-source = "."
+features = ["pyo3/extension-module"]
