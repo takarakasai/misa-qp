@@ -2389,6 +2389,16 @@ impl Daqp {
             return Exit::Infeasible;
         }
         self.noise_floor = false;
+        // A working set dropped after the last update (`deactivate`, or soft
+        // weights set after `setup`) is rebuilt here, so that the
+        // equalities enter it again
+        if self.pending_activate {
+            self.reset_workspace();
+            if let Err(e) = self.activate_constraints() {
+                return e;
+            }
+            self.pending_activate = false;
+        }
         let mut exit = if self.prox_eps > 0.0 {
             self.prox()
         } else {
